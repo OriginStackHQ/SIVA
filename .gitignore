@@ -1,0 +1,17 @@
+# Secrets
+.env
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Node / desktop
+desktop/node_modules/
+desktop/dist/
+
+# Rust / Tauri
+desktop/src-tauri/target/
+
+# Logs
+*.log
