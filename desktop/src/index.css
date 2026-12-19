@@ -1,0 +1,3 @@
+@import "tailwindcss";
+
+body { user-select: none; overflow: hidden; }
