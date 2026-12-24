@@ -1,4 +1,7 @@
 pipecat-ai[webrtc,openai]==1.19.0
+pipecat-gnani==0.6.1
+gnani-vachana==0.13.1
+websockets==15.0.1
 fastapi==0.168.4
 mss==10.2.0
 pillow==13.0.0
