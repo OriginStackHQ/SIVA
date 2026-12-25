@@ -1,7 +1,9 @@
 import base64
 import io
 
+from loguru import logger
 from pipecat.frames.frames import (
+    ErrorFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
@@ -150,17 +152,47 @@ class ScreenOnDemand(FrameProcessor):
             self._held.append(frame)
 
 
+def _is_recoverable_stt_error(error: str) -> bool:
+    text = (error or "").strip()
+    return text.startswith("Gnani STT: ") or "no speech segment" in text.lower()
+
+
+class STTErrorFilter(FrameProcessor):
+    """Keeps recoverable STT stream errors from ending the session."""
+
+    def __init__(self, stt):
+        super().__init__()
+        self._stt = stt
+
+    async def process_frame(self, frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if (
+            direction == FrameDirection.UPSTREAM
+            and isinstance(frame, ErrorFrame)
+            and frame.processor is self._stt
+            and _is_recoverable_stt_error(frame.error)
+        ):
+            logger.warning(f"Ignoring recoverable STT error: {frame.error}")
+            return
+        await self.push_frame(frame, direction)
+
+
 class SilentFilter(FrameProcessor):
     """Drops a reply that starts with [SILENT], even when it arrives in pieces."""
 
-    def __init__(self):
+    def __init__(self, rtvi=None):
         super().__init__()
+        self._rtvi = rtvi
         self._reset()
 
     def _reset(self):
         self._held = ""
         self._decided = False
         self._drop = False
+
+    async def _notify_idle(self):
+        if self._rtvi:
+            await self._rtvi.send_server_message({"type": "turn", "state": "idle"})
 
     async def process_frame(self, frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -180,9 +212,12 @@ class SilentFilter(FrameProcessor):
         elif isinstance(frame, LLMFullResponseEndFrame):
             # A short reply such as "[" that ended before we could decide.
             start = self._held.strip().upper()
+            dropped = self._drop or (not self._decided and start == SILENT)
             if not self._decided and start and start != SILENT:
                 await self.push_frame(LLMTextFrame(self._held), direction)
             self._reset()
+            if dropped:
+                await self._notify_idle()
         await self.push_frame(frame, direction)
 
 

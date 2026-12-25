@@ -10,10 +10,17 @@ from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from loguru import logger
+from pipecat.frames.frames import (
+    ProposedUserStartedSpeakingFrame,
+    ProposedUserStoppedSpeakingFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
 from pipecat.processors.frameworks.rtvi import RTVIObserverParams, RTVIProcessor
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transports.base_transport import TransportParams
@@ -24,8 +31,15 @@ from pipecat.transports.smallwebrtc.request_handler import (
     SmallWebRTCRequestHandler,
 )
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
+from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
-from processors import ScreenOnDemand, SilentFilter, TranscriptRelay, VoiceLanguage
+from processors import (
+    STTErrorFilter,
+    ScreenOnDemand,
+    SilentFilter,
+    TranscriptRelay,
+    VoiceLanguage,
+)
 
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
@@ -208,7 +222,7 @@ def make_voice_language(tts):
     return VoiceLanguage(tts, {"language": "auto"} if auto else {}, update_for)
 
 
-async def run_session(connection):
+async def run_session(connection, talk_mode="handsfree"):
     transport = SmallWebRTCTransport(
         webrtc_connection=connection,
         params=TransportParams(audio_in_enabled=True, audio_out_enabled=True),
@@ -221,15 +235,29 @@ async def run_session(connection):
         ),
     )
     llm.supports_developer_role = False
-    user, assistant = LLMContextAggregatorPair(context)
+    if talk_mode == "ptt":
+        user_params = LLMUserAggregatorParams(
+            user_turn_strategies=ExternalUserTurnStrategies(),
+            user_turn_stop_timeout=2.5,
+        )
+    else:
+        user_params = None
+    user, assistant = LLMContextAggregatorPair(context, user_params=user_params)
+    stt = make_stt()
     tts = make_tts()
     rtvi = RTVIProcessor()
 
+    @user.event_handler("on_user_turn_stopped")
+    async def on_user_turn_stopped(_user, _strategy, message):
+        if not message.content:
+            await rtvi.send_server_message({"type": "turn", "state": "idle"})
+
     worker = PipelineWorker(
         Pipeline([
-            transport.input(), make_stt(), TranscriptRelay("user", rtvi), make_voice_language(tts),
-            user, llm, ScreenOnDemand(context, state), SilentFilter(),
-            TranscriptRelay("assistant", rtvi), tts, transport.output(), assistant,
+            transport.input(), STTErrorFilter(stt), stt, TranscriptRelay("user", rtvi),
+            make_voice_language(tts), user, llm, ScreenOnDemand(context, state),
+            SilentFilter(rtvi), TranscriptRelay("assistant", rtvi), tts,
+            transport.output(), assistant,
         ]),
         params=PipelineParams(audio_in_sample_rate=16000, audio_out_sample_rate=24000),
         idle_timeout_secs=None,
@@ -248,6 +276,18 @@ async def run_session(connection):
     async def on_message(_rtvi, message):
         if message.type == "screen":
             state["screen"] = bool((message.data or {}).get("on"))
+        elif message.type == "clear":
+            await rtvi.interrupt_bot()
+            await worker.flush_pipeline()
+            await user.reset()
+            await assistant.reset()
+            context.set_messages([])
+        elif message.type == "ptt" and talk_mode == "ptt":
+            action = (message.data or {}).get("action")
+            if action == "start":
+                await worker.queue_frame(ProposedUserStartedSpeakingFrame())
+            elif action == "stop":
+                await worker.queue_frame(ProposedUserStoppedSpeakingFrame())
 
     @transport.event_handler("on_client_disconnected")
     async def on_disconnected(_transport, _connection):
@@ -280,14 +320,20 @@ async def health():
 
 
 @app.post("/api/offer")
-async def offer(request: SmallWebRTCRequest, background: BackgroundTasks):
+async def offer(request: Request, background: BackgroundTasks):
     if not gnani_key():
         return JSONResponse({"error": "Speech service is not configured."}, status_code=400)
+    try:
+        offer_request = SmallWebRTCRequest.from_dict(await request.json())
+    except Exception:
+        return JSONResponse({"error": "Invalid offer request."}, status_code=400)
+    request_data = offer_request.request_data if isinstance(offer_request.request_data, dict) else {}
+    talk_mode = "ptt" if request_data.get("talkMode") == "ptt" else "handsfree"
 
     async def start(connection):
-        background.add_task(run_session, connection)
+        background.add_task(run_session, connection, talk_mode)
 
-    return await handler.handle_web_request(request, start)
+    return await handler.handle_web_request(offer_request, start)
 
 
 @app.patch("/api/offer")
@@ -298,7 +344,11 @@ async def ice(request: SmallWebRTCPatchRequest):
 
 def exit_with_parent():
     """The desktop app holds our stdin open. When it closes, the app is gone, so exit."""
-    sys.stdin.buffer.read()
+    try:
+        while os.read(0, 1):
+            pass
+    except OSError:
+        pass
     os._exit(0)
 
 
