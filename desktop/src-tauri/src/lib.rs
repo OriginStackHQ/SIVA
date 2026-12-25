@@ -2,6 +2,7 @@
 
 use std::{
     fs::File,
+    net::TcpListener,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::Mutex,
@@ -13,10 +14,11 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-const PORT: u16 = 7860;
+const DEFAULT_PORT: u16 = 7860;
 
 struct Engine {
     token: String,
+    port: u16,
     child: Mutex<Option<Child>>,
 }
 
@@ -29,7 +31,7 @@ struct EngineInfo {
 #[tauri::command]
 fn engine_info(engine: State<Engine>) -> EngineInfo {
     EngineInfo {
-        url: format!("http://127.0.0.1:{PORT}"),
+        url: format!("http://127.0.0.1:{}", engine.port),
         token: engine.token.clone(),
     }
 }
@@ -39,7 +41,35 @@ fn quit(app: AppHandle) {
     app.exit(0);
 }
 
-fn start_engine(token: &str) -> std::io::Result<Child> {
+#[tauri::command]
+fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let new_height = (height.clamp(1.0, 2000.0) * scale).round() as u32;
+    let size = window.outer_size().map_err(|e| e.to_string())?;
+    if size.height == new_height {
+        return Ok(());
+    }
+    let position = window.outer_position().map_err(|e| e.to_string())?;
+    let new_y = position.y + size.height as i32 - new_height as i32;
+    window
+        .set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+            size.width,
+            new_height,
+        )))
+        .map_err(|e| e.to_string())?;
+    window
+        .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            position.x,
+            new_y,
+        )))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn start_engine(token: &str, port: u16) -> std::io::Result<Child> {
     // Development layout: project/desktop/src-tauri. Change this when packaging.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = root.join(if cfg!(windows) {
@@ -53,7 +83,7 @@ fn start_engine(token: &str) -> std::io::Result<Child> {
         .arg("-u")
         .arg(root.join("engine/server.py"))
         .env("ENGINE_TOKEN", token)
-        .env("PORT", PORT.to_string())
+        .env("PORT", port.to_string())
         .env("PARENT_PIPE", "1")
         .stdin(Stdio::piped()) // the engine exits when this pipe closes
         .stdout(log.try_clone()?)
@@ -70,19 +100,29 @@ pub fn run() {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![engine_info, quit])
+        .invoke_handler(tauri::generate_handler![engine_info, quit, set_window_height])
         .setup(move |app| {
-            let child = start_engine(&token)?;
+            let port = TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .unwrap_or(DEFAULT_PORT);
+            let child = start_engine(&token, port)?;
             app.manage(Engine {
                 token,
+                port,
                 child: Mutex::new(Some(child)),
             });
 
-            // Ctrl+Shift+Space switches between Live and Stop from any app.
+            // Ctrl+Shift+Space switches Live/Stop, or holds to talk in PTT mode.
             app.global_shortcut()
                 .on_shortcut("CmdOrCtrl+Shift+Space", |app, _shortcut, event| {
-                    if event.state() == ShortcutState::Pressed {
-                        let _ = app.emit("toggle-live", ());
+                    match event.state() {
+                        ShortcutState::Pressed => {
+                            let _ = app.emit("shortcut-down", ());
+                        }
+                        ShortcutState::Released => {
+                            let _ = app.emit("shortcut-up", ());
+                        }
                     }
                 })?;
 
