@@ -14,7 +14,7 @@ SIVA is a desktop voice assistant for Windows and macOS. In Live mode it listens
 
 | ID | Requirement |
 |---|---|
-| R1 | **Live** mode: the microphone is always listening. No push-to-talk and no wake name. |
+| R1 | **Live** mode starts a voice session. The default talk mode is hold-to-talk; hands-free (microphone always listening) is selectable in Settings. No wake name. |
 | R2 | **Stop** mode: microphone released, no audio processing, no screenshots. |
 | R3 | All speech becomes text and goes to the AI. The AI decides, from its instructions, whether to answer. |
 | R4 | If speech is not meant for the assistant, the AI returns `[SILENT]` and nothing is spoken. |
@@ -26,15 +26,17 @@ SIVA is a desktop voice assistant for Windows and macOS. In Live mode it listens
 | R10 | Speech is multi-language: STT auto-detects the spoken language without forcing English, and TTS replies in that language. |
 | R11 | Live transcripts of both the user (final, with detected language) and the assistant appear in the window. `[SILENT]` and `[SCREEN]` are never shown or spoken. |
 | R12 | A Mute button pauses microphone capture without ending the session. |
+| R13 | A Settings control lets the user choose the microphone input and speaker output; the selections are remembered across sessions. |
+| R14 | Talk mode is selectable in Settings: Hold to talk (default) or Hands-free. Hold-to-talk sends audio only while the talk control or shortcut is held. |
 
-**Non-goals for version 1:** controlling mouse or keyboard, opening apps, wake words, push-to-talk, user accounts, cloud hosting, mobile.
+**Non-goals for version 1:** controlling mouse or keyboard, opening apps, wake words, user accounts, cloud hosting, mobile.
 
 ## 2. Architecture
 
 ```
 Tauri 2 app (desktop/)                               Python engine (engine/), 127.0.0.1:7860
   React + TypeScript + Tailwind (webview)
-    microphone, echo cancellation, speaker <--WebRTC--> Gnani Prisma STT (multi) -> VAD/Smart Turn
+    microphone, echo cancellation, speaker <--WebRTC--> Gnani Prisma STT (multi) -> VAD/Smart Turn or PTT turns
     Live/Stop, Screen, Mute, Quit       --HTTP---->      -> AI (screen on demand) -> [SILENT] filter
     live transcripts (RTVI messages)                    -> Gnani Timbre TTS (multilingual voice)
   Rust shell
@@ -79,7 +81,7 @@ RTVI support comes from `PipelineWorker` (`RTVIProcessor` prepended, default obs
 
 The app uses SIVA's own Gnani key from `.env`; end users never see or enter it. If the key is missing or rejected, Live shows an error in the status line.
 
-The window is a compact overlay (360×280) with the orb and buttons (Live/Stop, Screen on/off, Mute/Unmute, Quit), a status line and a scrollable live transcript panel. Drag any non-button area of the panel to move it. The transcript panel keeps the conversation: each final user transcript (with the detected language) and each assistant reply is appended; the assistant reply streams in place; interim user frames, if a provider sends them, update the same line. Transcripts clear on Stop/start and a `[SILENT]` reply clears any empty assistant entry and returns to Listening. **Mute** calls `enableMic(false)` and shows "Muted"; the session stays connected. **Screen on/off** sends the `screen` client message; screenshots start off, and while off the AI is told it cannot see the screen.
+The window is a transparent frameless always-on-top glass card (388 px wide, height fits its content) with a compact header (SIVA icon, title, inline status, Transcript button with entry count, Settings, Quit) and a capsule control row: animated canvas voice orb, Live/Starting/Stop button, Screen on/off, and Mute/Unmute. The `Transcript` button opens a collapsible drawer with the scrollable live transcript; the window grows upward and shrinks back while keeping its bottom edge fixed. Drag any non-button area of the card to move it. The transcript keeps the conversation: each final user transcript (with the detected language) and each assistant reply is appended; the assistant reply streams in place; interim user frames, if a provider sends them, update the same line. Transcripts clear on Stop/start and a `[SILENT]` reply clears any empty assistant entry and returns to Listening. **Mute** calls `enableMic(false)` and shows "Muted"; the session stays connected. The transcript **Clear** button empties the transcript and resets the live AI conversation context without ending the session. A gear **Settings** button opens a compact drawer with a Microphone select (System default plus available inputs, persisted across sessions) and a refresh button; choosing an input calls `updateMic` while live and is applied on the next Live start. **Screen on/off** sends the `screen` client message; screenshots start off, and while off the AI is told it cannot see the screen. Fonts (DM Sans, Plus Jakarta Sans, JetBrains Mono) are bundled locally.
 
 Interruption: speech detected -> playback stops -> pending AI and voice output is cancelled -> new speech is transcribed. An interrupted partial assistant caption stays in the list as final; the next assistant reply appends a new line.
 
@@ -93,10 +95,12 @@ The Rust shell makes a random token on each start and passes it to the engine as
 |---|---|
 | Tauri command `engine_info` -> `{url, token}` | Frontend learns how to reach the engine |
 | Tauri command `quit` | Close the app |
+| Tauri command `set_window_height` | Resize the frameless window to the measured card height while keeping its bottom edge fixed |
 | Tauri event `toggle-live` | Sent by the tray and Ctrl/Cmd+Shift+Space |
 | `GET /health` | Engine is up |
 | `POST` / `PATCH /api/offer` | WebRTC setup; returns 400 when the speech service is not configured |
 | client message `screen` `{"on": bool}` | Screenshots on or off |
+| client message `clear` `{}` | Clears the live transcript and AI conversation context without stopping |
 | RTVI server message `{"type":"transcript","role":"user","text":...,"final":bool,"language":...}` | Live user caption with detected language; appended to the transcript list (Gnani sends final transcripts) |
 | RTVI server message `{"type":"transcript","role":"assistant","text":...,"final":bool}` | Sanitized live assistant caption; streams into the current reply line, first event of a reply has empty text and `final: false` |
 
@@ -114,6 +118,7 @@ project/
   engine/             server.py  processors.py  requirements.txt
   desktop/            package.json  vite.config.ts  tsconfig.json  index.html
     src/              main.tsx  App.tsx  useVoice.ts  engine.ts  index.css
+                      core/  components/  lib/  assets/images/
     src-tauri/        Cargo.toml  build.rs  tauri.conf.json  Info.plist  capabilities/  src/  icons/
   .venv/
 ```
@@ -245,7 +250,9 @@ uvicorn==0.58.0
 import base64
 import io
 
+from loguru import logger
 from pipecat.frames.frames import (
+    ErrorFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
@@ -394,17 +401,47 @@ class ScreenOnDemand(FrameProcessor):
             self._held.append(frame)
 
 
+def _is_recoverable_stt_error(error: str) -> bool:
+    text = (error or "").strip()
+    return text.startswith("Gnani STT: ") or "no speech segment" in text.lower()
+
+
+class STTErrorFilter(FrameProcessor):
+    """Keeps recoverable STT stream errors from ending the session."""
+
+    def __init__(self, stt):
+        super().__init__()
+        self._stt = stt
+
+    async def process_frame(self, frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if (
+            direction == FrameDirection.UPSTREAM
+            and isinstance(frame, ErrorFrame)
+            and frame.processor is self._stt
+            and _is_recoverable_stt_error(frame.error)
+        ):
+            logger.warning(f"Ignoring recoverable STT error: {frame.error}")
+            return
+        await self.push_frame(frame, direction)
+
+
 class SilentFilter(FrameProcessor):
     """Drops a reply that starts with [SILENT], even when it arrives in pieces."""
 
-    def __init__(self):
+    def __init__(self, rtvi=None):
         super().__init__()
+        self._rtvi = rtvi
         self._reset()
 
     def _reset(self):
         self._held = ""
         self._decided = False
         self._drop = False
+
+    async def _notify_idle(self):
+        if self._rtvi:
+            await self._rtvi.send_server_message({"type": "turn", "state": "idle"})
 
     async def process_frame(self, frame, direction: FrameDirection):
         await super().process_frame(frame, direction)
@@ -424,9 +461,12 @@ class SilentFilter(FrameProcessor):
         elif isinstance(frame, LLMFullResponseEndFrame):
             # A short reply such as "[" that ended before we could decide.
             start = self._held.strip().upper()
+            dropped = self._drop or (not self._decided and start == SILENT)
             if not self._decided and start and start != SILENT:
                 await self.push_frame(LLMTextFrame(self._held), direction)
             self._reset()
+            if dropped:
+                await self._notify_idle()
         await self.push_frame(frame, direction)
 
 
@@ -511,10 +551,17 @@ from fastapi import BackgroundTasks, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from loguru import logger
+from pipecat.frames.frames import (
+    ProposedUserStartedSpeakingFrame,
+    ProposedUserStoppedSpeakingFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import LLMContextAggregatorPair
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
 from pipecat.processors.frameworks.rtvi import RTVIObserverParams, RTVIProcessor
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.transports.base_transport import TransportParams
@@ -525,8 +572,15 @@ from pipecat.transports.smallwebrtc.request_handler import (
     SmallWebRTCRequestHandler,
 )
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
+from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
-from processors import ScreenOnDemand, SilentFilter, TranscriptRelay, VoiceLanguage
+from processors import (
+    STTErrorFilter,
+    ScreenOnDemand,
+    SilentFilter,
+    TranscriptRelay,
+    VoiceLanguage,
+)
 
 
 ENV_PATH = Path(__file__).resolve().parent.parent / ".env"
@@ -709,7 +763,7 @@ def make_voice_language(tts):
     return VoiceLanguage(tts, {"language": "auto"} if auto else {}, update_for)
 
 
-async def run_session(connection):
+async def run_session(connection, talk_mode="handsfree"):
     transport = SmallWebRTCTransport(
         webrtc_connection=connection,
         params=TransportParams(audio_in_enabled=True, audio_out_enabled=True),
@@ -722,15 +776,29 @@ async def run_session(connection):
         ),
     )
     llm.supports_developer_role = False
-    user, assistant = LLMContextAggregatorPair(context)
+    if talk_mode == "ptt":
+        user_params = LLMUserAggregatorParams(
+            user_turn_strategies=ExternalUserTurnStrategies(),
+            user_turn_stop_timeout=2.5,
+        )
+    else:
+        user_params = None
+    user, assistant = LLMContextAggregatorPair(context, user_params=user_params)
+    stt = make_stt()
     tts = make_tts()
     rtvi = RTVIProcessor()
 
+    @user.event_handler("on_user_turn_stopped")
+    async def on_user_turn_stopped(_user, _strategy, message):
+        if not message.content:
+            await rtvi.send_server_message({"type": "turn", "state": "idle"})
+
     worker = PipelineWorker(
         Pipeline([
-            transport.input(), make_stt(), TranscriptRelay("user", rtvi), make_voice_language(tts),
-            user, llm, ScreenOnDemand(context, state), SilentFilter(),
-            TranscriptRelay("assistant", rtvi), tts, transport.output(), assistant,
+            transport.input(), STTErrorFilter(stt), stt, TranscriptRelay("user", rtvi),
+            make_voice_language(tts), user, llm, ScreenOnDemand(context, state),
+            SilentFilter(rtvi), TranscriptRelay("assistant", rtvi), tts,
+            transport.output(), assistant,
         ]),
         params=PipelineParams(audio_in_sample_rate=16000, audio_out_sample_rate=24000),
         idle_timeout_secs=None,
@@ -749,6 +817,18 @@ async def run_session(connection):
     async def on_message(_rtvi, message):
         if message.type == "screen":
             state["screen"] = bool((message.data or {}).get("on"))
+        elif message.type == "clear":
+            await rtvi.interrupt_bot()
+            await worker.flush_pipeline()
+            await user.reset()
+            await assistant.reset()
+            context.set_messages([])
+        elif message.type == "ptt" and talk_mode == "ptt":
+            action = (message.data or {}).get("action")
+            if action == "start":
+                await worker.queue_frame(ProposedUserStartedSpeakingFrame())
+            elif action == "stop":
+                await worker.queue_frame(ProposedUserStoppedSpeakingFrame())
 
     @transport.event_handler("on_client_disconnected")
     async def on_disconnected(_transport, _connection):
@@ -781,14 +861,20 @@ async def health():
 
 
 @app.post("/api/offer")
-async def offer(request: SmallWebRTCRequest, background: BackgroundTasks):
+async def offer(request: Request, background: BackgroundTasks):
     if not gnani_key():
         return JSONResponse({"error": "Speech service is not configured."}, status_code=400)
+    try:
+        offer_request = SmallWebRTCRequest.from_dict(await request.json())
+    except Exception:
+        return JSONResponse({"error": "Invalid offer request."}, status_code=400)
+    request_data = offer_request.request_data if isinstance(offer_request.request_data, dict) else {}
+    talk_mode = "ptt" if request_data.get("talkMode") == "ptt" else "handsfree"
 
     async def start(connection):
-        background.add_task(run_session, connection)
+        background.add_task(run_session, connection, talk_mode)
 
-    return await handler.handle_web_request(request, start)
+    return await handler.handle_web_request(offer_request, start)
 
 
 @app.patch("/api/offer")
@@ -799,7 +885,11 @@ async def ice(request: SmallWebRTCPatchRequest):
 
 def exit_with_parent():
     """The desktop app holds our stdin open. When it closes, the app is gone, so exit."""
-    sys.stdin.buffer.read()
+    try:
+        while os.read(0, 1):
+            pass
+    except OSError:
+        pass
     os._exit(0)
 
 
@@ -824,9 +914,13 @@ if __name__ == "__main__":
     "tauri": "tauri"
   },
   "dependencies": {
+    "@fontsource/dm-sans": "^5.3.1",
+    "@fontsource/jetbrains-mono": "^5.3.1",
+    "@fontsource/plus-jakarta-sans": "^5.3.1",
     "@pipecat-ai/client-js": "^1.20.0",
     "@pipecat-ai/small-webrtc-transport": "^1.12.1",
     "@tauri-apps/api": "^2.13.0",
+    "lucide-react": "^0.546.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },
@@ -873,9 +967,10 @@ export default defineConfig({
 
 ```html
 <!doctype html>
-<html lang="en">
+<html lang="en" class="dark">
   <head>
-    <meta charset="utf-8" />
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>SIVA</title>
   </head>
   <body>
@@ -889,14 +984,175 @@ export default defineConfig({
 
 ```css
 @import "tailwindcss";
+@custom-variant dark (&:where(.dark, .dark *));
 
-body { user-select: none; overflow: hidden; }
+@theme {
+  --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+  --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+
+  --color-canvas: #060811;
+  --color-glass: rgba(15, 19, 34, 0.56);
+  --color-glass-elevated: rgba(255, 255, 255, 0.06);
+  --color-glass-border: rgba(255, 255, 255, 0.14);
+
+  --color-ink: #f4f6fc;
+  --color-ink-secondary: #b6c2d9;
+  --color-ink-muted: #8492af;
+
+  --color-gemini-blue: #4285f4;
+  --color-gemini-sky: #7cacf8;
+  --color-gemini-violet: #9b72cb;
+  --color-gemini-rose: #d96570;
+  --color-amber-signal: #f5b041;
+  --color-crimson-signal: #f26d7d;
+}
+
+@layer base {
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    font-family: var(--font-sans);
+    background-color: transparent;
+    color: var(--color-ink);
+  }
+
+  body {
+    user-select: none;
+    overflow: hidden;
+  }
+
+  .transcript-scroll {
+    scrollbar-width: thin;
+    scrollbar-color: rgba(155, 114, 203, 0.28) transparent;
+  }
+
+  .transcript-scroll::-webkit-scrollbar {
+    width: 5px;
+  }
+
+  .transcript-scroll::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  .transcript-scroll::-webkit-scrollbar-thumb {
+    background: linear-gradient(180deg, rgba(66, 133, 244, 0.35), rgba(155, 114, 203, 0.35));
+    border-radius: 9999px;
+  }
+
+  .transcript-scroll::-webkit-scrollbar-thumb:hover {
+    background: linear-gradient(180deg, rgba(124, 172, 248, 0.55), rgba(155, 114, 203, 0.55));
+  }
+
+  .no-drag {
+    -webkit-app-region: no-drag;
+    app-region: no-drag;
+  }
+
+  .gemini-glass {
+    background: linear-gradient(
+      145deg,
+      rgba(14, 14, 16, 0.86) 0%,
+      rgba(5, 5, 7, 0.82) 52%,
+      rgba(10, 10, 12, 0.86) 100%
+    );
+    backdrop-filter: blur(28px) saturate(155%);
+    -webkit-backdrop-filter: blur(28px) saturate(155%);
+    box-shadow:
+      0 28px 80px -20px rgba(0, 0, 0, 0.85),
+      0 0 0 1px rgba(255, 255, 255, 0.06) inset,
+      0 1px 0 0 rgba(255, 255, 255, 0.18) inset;
+  }
+
+  .gemini-cta {
+    background: linear-gradient(115deg, #4285f4 0%, #7d74e2 54%, #9b72cb 100%);
+    box-shadow:
+      0 8px 24px -8px rgba(66, 133, 244, 0.58),
+      0 1px 0 0 rgba(255, 255, 255, 0.28) inset;
+  }
+
+  .gemini-cta:hover {
+    background: linear-gradient(115deg, #5a97f8 0%, #8e85ea 54%, #ad84da 100%);
+    box-shadow:
+      0 10px 28px -6px rgba(124, 172, 248, 0.62),
+      0 1px 0 0 rgba(255, 255, 255, 0.34) inset;
+  }
+
+  .gemini-text-gradient {
+    background: linear-gradient(100deg, #8ab4f8 0%, #c4a4f5 60%, #e49aa2 100%);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+}
+
+@keyframes siva-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes siva-breathe {
+  0%,
+  100% {
+    opacity: 0.62;
+    transform: scale(0.95);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.05);
+  }
+}
+
+@keyframes gemini-aurora {
+  0%,
+  100% {
+    transform: translate3d(0, 0, 0) scale(1);
+    opacity: 0.72;
+  }
+  50% {
+    transform: translate3d(18px, -12px, 0) scale(1.06);
+    opacity: 0.92;
+  }
+}
+
+.animate-siva-spin {
+  animation: siva-spin 1.15s linear infinite;
+}
+
+.animate-siva-breathe {
+  animation: siva-breathe 2.5s ease-in-out infinite;
+}
+
+.animate-gemini-aurora {
+  animation: gemini-aurora 11s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .animate-siva-spin,
+  .animate-siva-breathe,
+  .animate-gemini-aurora {
+    animation: none;
+  }
+}
 ```
 
 ### 8.11 `desktop/src/main.tsx`
 
 ```tsx
 import { createRoot } from "react-dom/client";
+import "@fontsource/dm-sans/latin-400.css";
+import "@fontsource/dm-sans/latin-400-italic.css";
+import "@fontsource/dm-sans/latin-500.css";
+import "@fontsource/dm-sans/latin-600.css";
+import "@fontsource/plus-jakarta-sans/latin-500.css";
+import "@fontsource/plus-jakarta-sans/latin-600.css";
+import "@fontsource/plus-jakarta-sans/latin-700.css";
+import "@fontsource/jetbrains-mono/latin-400.css";
+import "@fontsource/jetbrains-mono/latin-500.css";
 import App from "./App";
 import "./index.css";
 
@@ -924,126 +1180,515 @@ export async function waitForEngine(url: string, token: string) {
 import { PipecatClient } from "@pipecat-ai/client-js";
 import { SmallWebRTCTransport, WavMediaManager } from "@pipecat-ai/small-webrtc-transport";
 import { invoke } from "@tauri-apps/api/core";
-import { useRef, useState } from "react";
+import { useCallback, useEffect, useReducer, useRef, useState } from "react";
+import { INITIAL_SESSION_STATE, sessionReducer, type TalkMode } from "./core/session";
 import { waitForEngine } from "./engine";
 
-export type Status = "Stopped" | "Starting" | "Listening" | "Hearing you" | "Thinking" | "Speaking" | "Error";
+function formatError(value: any): string {
+  const data = value?.data ?? value;
+  if (typeof data === "string") return data;
+  if (data?.error) {
+    return typeof data.error === "string" ? data.error : JSON.stringify(data.error);
+  }
+  if (data?.message) return String(data.message);
+  try {
+    return JSON.stringify(data);
+  } catch {
+    return "Speech engine error.";
+  }
+}
 
-export type Caption = { text: string; final: boolean; language: string };
+interface LevelMeter {
+  context: AudioContext;
+  source: MediaStreamAudioSourceNode;
+  analyser: AnalyserNode;
+  sink: GainNode;
+  track: MediaStreamTrack;
+  data: Float32Array<ArrayBuffer>;
+  frame: number;
+  active: boolean;
+  smoothed: number;
+  kind: "user" | "bot";
+}
 
-export type Transcript = Caption & { id: number; role: "user" | "assistant" };
+const MIC_STORAGE_KEY = "siva.micDeviceId";
+const SPEAKER_STORAGE_KEY = "siva.speakerDeviceId";
+const TALK_MODE_STORAGE_KEY = "siva.talkMode";
+const PSEUDO_MIC_IDS = new Set(["default", "communications"]);
 
-function captionFrom(data: any): Caption {
-  return {
-    text: typeof data?.text === "string" ? data.text : "",
-    final: Boolean(data?.final),
-    language: typeof data?.language === "string" ? data.language : "",
-  };
+function readSavedMic(): string {
+  try {
+    return window.localStorage.getItem(MIC_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveMic(id: string): void {
+  try {
+    if (id) window.localStorage.setItem(MIC_STORAGE_KEY, id);
+    else window.localStorage.removeItem(MIC_STORAGE_KEY);
+  } catch {}
+}
+
+function readSavedSpeaker(): string {
+  try {
+    return window.localStorage.getItem(SPEAKER_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function saveSpeaker(id: string): void {
+  try {
+    if (id) window.localStorage.setItem(SPEAKER_STORAGE_KEY, id);
+    else window.localStorage.removeItem(SPEAKER_STORAGE_KEY);
+  } catch {}
+}
+
+function readSavedTalkMode(): TalkMode {
+  try {
+    return window.localStorage.getItem(TALK_MODE_STORAGE_KEY) === "handsfree"
+      ? "handsfree"
+      : "ptt";
+  } catch {
+    return "ptt";
+  }
+}
+
+function saveTalkMode(mode: TalkMode): void {
+  try {
+    window.localStorage.setItem(TALK_MODE_STORAGE_KEY, mode);
+  } catch {}
+}
+
+function normalizeMics(devices: MediaDeviceInfo[]): MediaDeviceInfo[] {
+  return devices.filter(
+    (device) =>
+      device.kind === "audioinput" &&
+      device.deviceId.length > 0 &&
+      !PSEUDO_MIC_IDS.has(device.deviceId)
+  );
+}
+
+function normalizeSpeakers(devices: MediaDeviceInfo[]): MediaDeviceInfo[] {
+  return devices.filter(
+    (device) =>
+      device.kind === "audiooutput" &&
+      device.deviceId.length > 0 &&
+      !PSEUDO_MIC_IDS.has(device.deviceId)
+  );
+}
+
+function supportsSpeakerSelection(): boolean {
+  return (
+    typeof HTMLMediaElement !== "undefined" && "setSinkId" in HTMLMediaElement.prototype
+  );
+}
+
+async function applySpeaker(audio: HTMLAudioElement, id: string): Promise<void> {
+  if (!supportsSpeakerSelection()) return;
+  try {
+    await audio.setSinkId(id || "");
+  } catch {}
+}
+
+async function requestMicPermission(): Promise<void> {
+  if (!navigator.mediaDevices?.getUserMedia) return;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    stream.getTracks().forEach((track) => track.stop());
+  } catch {}
+}
+
+async function applyTransportMic(transport: SmallWebRTCTransport, id: string): Promise<void> {
+  try {
+    if (id) {
+      const hasMic = (devices: MediaDeviceInfo[]) =>
+        normalizeMics(devices).some((mic) => mic.deviceId === id);
+      let devices = await transport.getAllMics();
+      if (!hasMic(devices)) {
+        if (devices.length === 0 || devices.some((mic) => !mic.label)) {
+          await requestMicPermission();
+          devices = await transport.getAllMics();
+        }
+        if (!hasMic(devices)) return;
+      }
+    }
+    await transport.updateMic(id);
+  } catch {}
 }
 
 export function useVoice() {
-  const [status, setStatus] = useState<Status>("Stopped");
-  const [error, setError] = useState("");
-  const [screenOn, setScreenOn] = useState(false);
-  const [muted, setMuted] = useState(false);
-  const [transcripts, setTranscripts] = useState<Transcript[]>([]);
-  const nextId = useRef(1);
+  const [state, dispatch] = useReducer(sessionReducer, INITIAL_SESSION_STATE);
+  const [levels, setLevels] = useState({ user: 0, bot: 0 });
+  const [mics, setMics] = useState<MediaDeviceInfo[]>([]);
+  const [speakers, setSpeakers] = useState<MediaDeviceInfo[]>([]);
+  const selectedMic = useRef(readSavedMic());
+  const [micId, setMicId] = useState(selectedMic.current);
+  const selectedSpeaker = useRef(readSavedSpeaker());
+  const [speakerId, setSpeakerId] = useState(selectedSpeaker.current);
+  const [speakerSelectionSupported] = useState(() => supportsSpeakerSelection());
+  const [talkMode, setTalkModeState] = useState<TalkMode>(readSavedTalkMode);
+  const talkModeRef = useRef(talkMode);
+  const sessionMode = useRef<TalkMode>("ptt");
+  const holding = useRef(false);
   const client = useRef<PipecatClient | undefined>(undefined);
+  const transportRef = useRef<SmallWebRTCTransport | null>(null);
+  const appliedMic = useRef("");
   const ready = useRef(false);
   const screen = useRef(false);
-  const mutedRef = useRef(false);
+  const muted = useRef(false);
   const speaker = useRef(new Audio());
+  const micMeter = useRef<LevelMeter | null>(null);
+  const botMeter = useRef<LevelMeter | null>(null);
 
-  function clearTranscripts() {
-    nextId.current = 1;
-    setTranscripts([]);
+  useEffect(() => {
+    screen.current = state.screenEnabled;
+  }, [state.screenEnabled]);
+
+  const refreshDevices = useCallback(async (requestPermission = false) => {
+    const readMics = async (): Promise<MediaDeviceInfo[]> => {
+      const current = client.current;
+      if (current) {
+        try {
+          return normalizeMics(await current.getAllMics());
+        } catch {}
+      }
+      if (!navigator.mediaDevices?.enumerateDevices) return [];
+      try {
+        return normalizeMics(await navigator.mediaDevices.enumerateDevices());
+      } catch {
+        return [];
+      }
+    };
+    const readSpeakers = async (): Promise<MediaDeviceInfo[]> => {
+      if (!navigator.mediaDevices?.enumerateDevices) return [];
+      try {
+        return normalizeSpeakers(await navigator.mediaDevices.enumerateDevices());
+      } catch {
+        return [];
+      }
+    };
+
+    let micList = await readMics();
+    let speakerList = await readSpeakers();
+    if (
+      requestPermission &&
+      (micList.length === 0 ||
+        micList.some((mic) => !mic.label) ||
+        speakerList.length === 0 ||
+        speakerList.some((device) => !device.label))
+    ) {
+      await requestMicPermission();
+      micList = await readMics();
+      speakerList = await readSpeakers();
+    }
+    setMics(micList);
+    setSpeakers(speakerList);
+  }, []);
+
+  useEffect(() => {
+    void refreshDevices(false);
+    const mediaDevices = navigator.mediaDevices;
+    if (!mediaDevices?.addEventListener) return;
+    const handleDeviceChange = () => {
+      void refreshDevices(false);
+    };
+    mediaDevices.addEventListener("devicechange", handleDeviceChange);
+    return () => mediaDevices.removeEventListener("devicechange", handleDeviceChange);
+  }, [refreshDevices]);
+
+  function stopMeter(ref: { current: LevelMeter | null }) {
+    const meter = ref.current;
+    if (!meter) return;
+    ref.current = null;
+    meter.active = false;
+    window.cancelAnimationFrame(meter.frame);
+    try {
+      meter.source.disconnect();
+      meter.analyser.disconnect();
+      meter.sink.disconnect();
+    } catch {}
+    void meter.context.close().catch(() => {});
   }
 
-  // Stop releases the microphone and ends the engine session.
+  function startMeter(
+    ref: { current: LevelMeter | null },
+    track: MediaStreamTrack,
+    kind: "user" | "bot"
+  ) {
+    const existing = ref.current;
+    if (existing && existing.track === track && existing.track.readyState === "live") return;
+    stopMeter(ref);
+    const AudioCtor =
+      window.AudioContext ??
+      (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AudioCtor) return;
+    try {
+      const context = new AudioCtor();
+      const source = context.createMediaStreamSource(new MediaStream([track]));
+      const analyser = context.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.2;
+      const sink = context.createGain();
+      sink.gain.value = 0;
+      source.connect(analyser);
+      analyser.connect(sink);
+      sink.connect(context.destination);
+      void context.resume().catch(() => {});
+
+      const meter: LevelMeter = {
+        context,
+        source,
+        analyser,
+        sink,
+        track,
+        data: new Float32Array(analyser.fftSize),
+        frame: 0,
+        active: true,
+        smoothed: 0,
+        kind,
+      };
+      ref.current = meter;
+
+      const measure = () => {
+        if (!meter.active) return;
+        meter.analyser.getFloatTimeDomainData(meter.data);
+        let sum = 0;
+        for (let i = 0; i < meter.data.length; i++) {
+          sum += meter.data[i] * meter.data[i];
+        }
+        const rms = Math.sqrt(sum / meter.data.length);
+        const gate = rms < 0.012 ? 0 : Math.min(1, rms * 4.2);
+        const next = gate > meter.smoothed ? gate : meter.smoothed * 0.82 + gate * 0.18;
+        meter.smoothed = next;
+        const live =
+          meter.track.readyState === "live" &&
+          (meter.kind === "bot" || meter.track.enabled);
+        const level = live ? next : 0;
+        setLevels((prev) =>
+          Math.abs(prev[meter.kind] - level) < 0.005
+            ? prev
+            : { ...prev, [meter.kind]: level }
+        );
+        meter.frame = window.requestAnimationFrame(measure);
+      };
+      meter.frame = window.requestAnimationFrame(measure);
+    } catch {
+      stopMeter(ref);
+    }
+  }
+
+  function stopMicMeter() {
+    stopMeter(micMeter);
+  }
+
+  function startMicMeter(track: MediaStreamTrack) {
+    startMeter(micMeter, track, "user");
+  }
+
+  function stopBotMeter() {
+    stopMeter(botMeter);
+  }
+
+  function startBotMeter(track: MediaStreamTrack) {
+    startMeter(botMeter, track, "bot");
+  }
+
+  useEffect(() => {
+    return () => {
+      const old = client.current;
+      client.current = undefined;
+      transportRef.current = null;
+      appliedMic.current = "";
+      stopMicMeter();
+      stopBotMeter();
+      speaker.current.srcObject = null;
+      void old?.disconnect().catch(() => {});
+    };
+  }, []);
+
   async function stop() {
     const old = client.current;
     client.current = undefined;
+    transportRef.current = null;
+    appliedMic.current = "";
     ready.current = false;
+    muted.current = false;
+    holding.current = false;
+    stopMicMeter();
+    stopBotMeter();
     speaker.current.srcObject = null;
-    clearTranscripts();
-    setStatus("Stopped");
+    setLevels({ user: 0, bot: 0 });
+    dispatch({ type: "STOP_REQUESTED" });
     try {
       await old?.disconnect();
     } catch {}
   }
 
   async function goLive() {
-    setError("");
-    setStatus("Starting");
-    clearTranscripts();
+    const mode = talkModeRef.current;
+    sessionMode.current = mode;
+    holding.current = false;
+    dispatch({ type: "START_REQUESTED", mode });
+    const transport = new SmallWebRTCTransport({ mediaManager: new WavMediaManager() });
     const current = new PipecatClient({
-      // The default media manager downloads code from a CDN; WavMediaManager is local.
-      transport: new SmallWebRTCTransport({ mediaManager: new WavMediaManager() }),
-      enableMic: !mutedRef.current,
+      transport,
+      enableMic: !muted.current && mode !== "ptt",
       enableCam: false,
       callbacks: {
         onBotReady: () => {
           if (client.current !== current) return;
           ready.current = true;
           current.sendClientMessage("screen", { on: screen.current });
-          setStatus("Listening");
+          const localTrack = current.tracks().local.audio;
+          if (localTrack && (mode !== "ptt" || holding.current)) startMicMeter(localTrack);
+          if (mode === "ptt") {
+            syncMicGate();
+          } else if (!muted.current) {
+            const preferred = selectedMic.current;
+            const actualId = localTrack?.getSettings().deviceId;
+            const needsSwitch = preferred
+              ? actualId !== preferred
+              : appliedMic.current !== preferred;
+            if (needsSwitch) {
+              appliedMic.current = preferred;
+              void applyTransportMic(transport, preferred);
+            }
+          }
+          dispatch({ type: "SESSION_READY" });
         },
         onTrackStarted: (track, participant) => {
-          if (track.kind !== "audio" || participant?.local) return;
+          if (client.current !== current) return;
+          if (track.kind !== "audio") return;
+          if (participant?.local) {
+            startMicMeter(track);
+            return;
+          }
           speaker.current.autoplay = true;
           speaker.current.srcObject = new MediaStream([track]);
+          void speaker.current.play().catch(() => {});
+          void applySpeaker(speaker.current, selectedSpeaker.current);
+          startBotMeter(track);
         },
-        onBotStartedSpeaking: () => setStatus("Speaking"),
-        onBotStoppedSpeaking: () => setStatus("Listening"),
-        onUserStartedSpeaking: () => setStatus("Hearing you"),
-        onUserStoppedSpeaking: () => setStatus("Thinking"),
-        onError: (message) => setError(JSON.stringify(message.data)),
-        onServerMessage: (data) => {
-          if (data?.type !== "transcript") return;
-          const caption = captionFrom(data);
-          if (data.role === "user") {
-            setTranscripts((prev) => {
-              const last = prev[prev.length - 1];
-              const open = last?.role === "user" && !last.final;
-              if (open) {
-                const next = { ...last, ...caption };
-                return caption.final && !caption.text ? prev.slice(0, -1) : [...prev.slice(0, -1), next];
-              }
-              if (!caption.text) return prev;
-              return [...prev, { ...caption, role: "user", id: nextId.current++ }];
-            });
-          } else if (data.role === "assistant") {
-            setTranscripts((prev) => {
-              const last = prev[prev.length - 1];
-              const open = last?.role === "assistant" && !last.final;
-              if (!caption.final && !caption.text) {
-                // A reply started: close an interrupted partial so the new reply appends.
-                return open ? [...prev.slice(0, -1), { ...last, final: true }] : prev;
-              }
-              if (open) {
-                return caption.final && !caption.text
-                  ? prev.slice(0, -1)
-                  : [...prev.slice(0, -1), { ...last, ...caption }];
-              }
-              if (!caption.text) return prev;
-              return [...prev, { ...caption, role: "assistant", id: nextId.current++ }];
-            });
-            if (caption.final && !caption.text) setStatus((s) => (s === "Thinking" ? "Listening" : s));
+        onTrackStopped: (track, participant) => {
+          if (client.current !== current) return;
+          if (track.kind !== "audio") return;
+          if (participant?.local) {
+            if (micMeter.current?.track === track) {
+              stopMicMeter();
+              setLevels((prev) => (prev.user === 0 ? prev : { ...prev, user: 0 }));
+            }
+            return;
+          }
+          if (botMeter.current?.track === track) {
+            stopBotMeter();
+            setLevels((prev) => (prev.bot === 0 ? prev : { ...prev, bot: 0 }));
           }
         },
-        onDisconnected: () => { if (client.current === current) void stop(); },
+        onAvailableMicsUpdated: (devices) => {
+          if (client.current !== current) return;
+          setMics(normalizeMics(devices));
+        },
+        onBotStartedSpeaking: () => {
+          if (client.current !== current) return;
+          dispatch({ type: "SET_STATUS", status: "Speaking" });
+        },
+        onBotStoppedSpeaking: () => {
+          if (client.current !== current) return;
+          dispatch({ type: "SET_STATUS", status: "Listening" });
+        },
+        onUserStartedSpeaking: () => {
+          if (client.current !== current) return;
+          dispatch({ type: "ASSISTANT_INTERRUPT" });
+          dispatch({ type: "SET_STATUS", status: "Hearing you" });
+        },
+        onUserStoppedSpeaking: () => {
+          if (client.current !== current) return;
+          dispatch({ type: "SET_STATUS", status: "Thinking" });
+        },
+        onBotInterrupted: () => {
+          if (client.current !== current) return;
+          dispatch({ type: "ASSISTANT_INTERRUPT" });
+        },
+        onClientUserAudioLevel: (level) => {
+          if (client.current !== current || muted.current || micMeter.current) return;
+          const next = Math.min(1, Math.max(0, level));
+          setLevels((prev) => (Math.abs(prev.user - next) < 0.01 ? prev : { ...prev, user: next }));
+        },
+        onClientBotAudioLevel: (level) => {
+          if (client.current !== current || botMeter.current) return;
+          const next = Math.min(1, Math.max(0, level));
+          setLevels((prev) => (Math.abs(prev.bot - next) < 0.01 ? prev : { ...prev, bot: next }));
+        },
+        onError: (message) => {
+          if (client.current !== current) return;
+          void fail(formatError(message));
+        },
+        onServerMessage: (data) => {
+          if (client.current !== current) return;
+          if (data?.type === "turn") {
+            if (data.state === "idle") {
+              dispatch({ type: "SET_STATUS", status: "Listening" });
+            }
+            return;
+          }
+          if (data?.type !== "transcript") return;
+          const text = typeof data.text === "string" ? data.text : "";
+          const final = Boolean(data.final);
+          const language = typeof data.language === "string" ? data.language : undefined;
+
+          if (data.role === "user") {
+            if (final) {
+              dispatch({ type: "USER_FINAL", text, language });
+            } else {
+              dispatch({ type: "USER_INTERIM", text, language });
+            }
+            return;
+          }
+
+          if (data.role === "assistant") {
+            if (!final && !text) {
+              dispatch({ type: "ASSISTANT_INTERRUPT" });
+              return;
+            }
+            if (final) {
+              dispatch({ type: "ASSISTANT_FINAL", text });
+            } else {
+              dispatch({ type: "ASSISTANT_DELTA", text, mode: "replace" });
+            }
+          }
+        },
+        onDisconnected: () => {
+          if (client.current === current) void stop();
+        },
       },
     });
-    client.current = current; // set before any await, so a second click means Stop
+
+    client.current = current;
+    transportRef.current = transport;
+    appliedMic.current = "";
+    void applySpeaker(speaker.current, selectedSpeaker.current);
     const { url, token } = await invoke<{ url: string; token: string }>("engine_info");
     await waitForEngine(url, token);
     if (client.current !== current) return;
+    if (!muted.current && (mode === "ptt" || selectedMic.current)) {
+      appliedMic.current = selectedMic.current;
+      await applyTransportMic(transport, selectedMic.current);
+    }
     await current.connect({
       webrtcRequestParams: {
         endpoint: url + "/api/offer",
         headers: new Headers({ "x-engine-token": token }),
+        requestData: { talkMode: mode },
       },
     });
+  }
+
+  async function fail(message: string) {
+    await stop();
+    dispatch({ type: "ENGINE_ERROR", message });
   }
 
   function toggleLive() {
@@ -1052,35 +1697,147 @@ export function useVoice() {
       void stop();
       return;
     }
-    goLive().catch(async (e) => {
-      await stop();
-      setError(e?.message ?? String(e));
-      setStatus("Error");
-    });
+    void goLive().catch((error) => fail(formatError(error)));
   }
 
   function toggleScreen() {
-    screen.current = !screen.current;
-    setScreenOn(screen.current);
-    client.current?.sendClientMessage("screen", { on: screen.current });
+    const next = !screen.current;
+    screen.current = next;
+    dispatch({ type: "SET_SCREEN", enabled: next });
+    client.current?.sendClientMessage("screen", { on: next });
+  }
+
+  function micShouldBeActive(): boolean {
+    if (muted.current) return false;
+    if (sessionMode.current === "ptt") return holding.current;
+    return true;
+  }
+
+  function syncMicGate() {
+    const current = client.current;
+    if (!current || !ready.current) return;
+    const transport = transportRef.current;
+    if (micShouldBeActive()) {
+      const preferred = selectedMic.current;
+      if (transport && appliedMic.current !== preferred) {
+        appliedMic.current = preferred;
+        void applyTransportMic(transport, preferred).finally(() => {
+          if (client.current === current && ready.current && micShouldBeActive()) {
+            current.enableMic(true);
+          }
+        });
+        return;
+      }
+      current.enableMic(true);
+      return;
+    }
+    current.enableMic(false);
+    if (sessionMode.current === "ptt" && !muted.current) {
+      const track = current.tracks().local.audio;
+      if (!track || track.readyState !== "live") {
+        if (transport) {
+          appliedMic.current = selectedMic.current;
+          void applyTransportMic(transport, selectedMic.current);
+        }
+      }
+    }
   }
 
   function toggleMute() {
-    const next = !mutedRef.current;
-    mutedRef.current = next;
-    setMuted(next);
-    client.current?.enableMic(!next);
+    const next = !muted.current;
+    muted.current = next;
+    dispatch({ type: "SET_MUTED", muted: next });
+    if (next) {
+      setLevels((prev) => ({ ...prev, user: 0 }));
+    }
+    syncMicGate();
   }
 
+  function startTalking() {
+    const current = client.current;
+    if (!current || !ready.current) return;
+    if (sessionMode.current !== "ptt" || muted.current || holding.current) return;
+    holding.current = true;
+    dispatch({ type: "SET_PTT_HELD", held: true });
+    current.sendClientMessage("ptt", { action: "start" });
+    syncMicGate();
+  }
+
+  function stopTalking() {
+    if (!holding.current) return;
+    holding.current = false;
+    dispatch({ type: "SET_PTT_HELD", held: false });
+    syncMicGate();
+    const current = client.current;
+    if (current && ready.current && sessionMode.current === "ptt") {
+      current.sendClientMessage("ptt", { action: "stop" });
+    }
+  }
+
+  function selectMic(id: string) {
+    if (selectedMic.current === id) return;
+    selectedMic.current = id;
+    setMicId(id);
+    saveMic(id);
+    if (client.current && ready.current && !muted.current) {
+      appliedMic.current = id;
+      client.current.updateMic(id);
+    }
+  }
+
+  function selectSpeaker(id: string) {
+    if (selectedSpeaker.current === id) return;
+    selectedSpeaker.current = id;
+    setSpeakerId(id);
+    saveSpeaker(id);
+    void applySpeaker(speaker.current, id);
+  }
+
+  function selectTalkMode(mode: TalkMode) {
+    if (talkModeRef.current === mode) return;
+    talkModeRef.current = mode;
+    setTalkModeState(mode);
+    saveTalkMode(mode);
+  }
+
+  function clearTranscript() {
+    dispatch({ type: "CLEAR_TRANSCRIPT" });
+    if (client.current && ready.current) {
+      client.current.sendClientMessage("clear", {});
+    }
+  }
+
+  const status = state.status;
+  const audioLevel =
+    status === "Speaking"
+      ? levels.bot
+      : status === "Hearing you"
+        ? levels.user
+        : status === "Listening"
+          ? levels.user
+          : 0;
+
   return {
-    status,
-    error,
-    screenOn,
-    muted,
-    transcripts,
+    state,
+    audioLevel,
+    stop,
     toggleLive,
     toggleScreen,
     toggleMute,
+    clearTranscript,
+    mics,
+    micId,
+    selectMic,
+    speakers,
+    speakerId,
+    selectSpeaker,
+    speakerSelectionSupported,
+    refreshDevices,
+    talkMode,
+    selectTalkMode,
+    pttHeld: state.pttHeld,
+    startTalking,
+    stopTalking,
   };
 }
 ```
@@ -1088,93 +1845,596 @@ export function useVoice() {
 ### 8.14 `desktop/src/App.tsx`
 
 ```tsx
-import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
-import { useEffect, useRef } from "react";
-import { useVoice, type Status, type Transcript } from "./useVoice";
-
-const orb: Record<Status, string> = {
-  Stopped: "bg-zinc-600",
-  Starting: "bg-zinc-500 animate-pulse",
-  Listening: "bg-blue-500",
-  "Hearing you": "bg-red-500 animate-pulse",
-  Thinking: "bg-indigo-500 animate-pulse",
-  Speaking: "bg-purple-500 animate-pulse",
-  Error: "bg-amber-500",
-};
-
-function CaptionLine({ entry }: { entry: Transcript }) {
-  if (!entry.text) return null;
-  return (
-    <p className={`whitespace-pre-wrap break-words ${entry.final ? "text-zinc-200" : "text-zinc-400 italic"}`}>
-      <span className="mr-1 font-semibold text-zinc-400">
-        {entry.role === "user" ? "You" : "SIVA"}
-        {entry.language ? ` (${entry.language.toUpperCase()})` : ""}:
-      </span>
-      {entry.text}
-    </p>
-  );
-}
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  ChevronDown,
+  Loader2,
+  Mic,
+  MicOff,
+  Monitor,
+  MonitorOff,
+  Power,
+  Radio,
+  Settings,
+  Square,
+} from "lucide-react";
+import { getSessionButtonState, isSessionRunningOrStarting } from "./core/session";
+import { SettingsPanel } from "./components/SettingsPanel";
+import { StatusIndicator } from "./components/StatusIndicator";
+import { TranscriptPanel } from "./components/TranscriptPanel";
+import { VoiceOrb } from "./components/VoiceOrb";
+import { SivaIcon } from "./components/SivaIcon";
+import {
+  isTauriEnvironment,
+  isToggleLiveShortcut,
+  listenHostEvents,
+  requestAppQuit,
+  resizeWindowHeight,
+  startWindowDrag,
+} from "./lib/tauriBridge";
+import { useVoice } from "./useVoice";
 
 export default function App() {
-  const { status, error, screenOn, muted, transcripts, toggleLive, toggleScreen, toggleMute } = useVoice();
-  const toggle = useRef(toggleLive);
-  toggle.current = toggleLive;
-  const bottom = useRef<HTMLDivElement>(null);
+  const {
+    state,
+    audioLevel,
+    stop,
+    toggleLive,
+    toggleScreen,
+    toggleMute,
+    clearTranscript,
+    mics,
+    micId,
+    selectMic,
+    speakers,
+    speakerId,
+    selectSpeaker,
+    speakerSelectionSupported,
+    refreshDevices,
+    talkMode,
+    selectTalkMode,
+    pttHeld,
+    startTalking,
+    stopTalking,
+  } = useVoice();
+  const [isQuit, setIsQuit] = useState(false);
+  const [isTranscriptOpen, setIsTranscriptOpen] = useState(false);
+  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
 
+  const mainRef = useRef<HTMLElement | null>(null);
+  const isTauri = isTauriEnvironment();
+  const isMac =
+    typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
+  const shortcutLabel = isMac ? "Cmd+Shift+Space" : "Ctrl+Shift+Space";
+
+  const buttonState = getSessionButtonState(state);
+  const sessionActive = isSessionRunningOrStarting(state);
+  const pttLive = state.isReady && state.talkMode === "ptt";
+  const pttLiveRef = useRef(pttLive);
+  pttLiveRef.current = pttLive;
+  const holdPointerId = useRef<number | null>(null);
+  const shortcutHeld = useRef(false);
+
+  const actionsRef = useRef({
+    toggleLive,
+    toggleScreen,
+    toggleMute,
+    stop,
+    startTalking,
+    stopTalking,
+  });
   useEffect(() => {
-    const unlisten = listen("toggle-live", () => toggle.current());
-    return () => void unlisten.then((off) => off());
+    actionsRef.current = {
+      toggleLive,
+      toggleScreen,
+      toggleMute,
+      stop,
+      startTalking,
+      stopTalking,
+    };
+  }, [toggleLive, toggleScreen, toggleMute, stop, startTalking, stopTalking]);
+
+  const handleToggleLive = useCallback(() => actionsRef.current.toggleLive(), []);
+  const handleToggleScreen = useCallback(() => actionsRef.current.toggleScreen(), []);
+  const handleToggleMute = useCallback(() => actionsRef.current.toggleMute(), []);
+  const handleShortcutPress = useCallback(() => {
+    if (pttLiveRef.current) actionsRef.current.startTalking();
+    else actionsRef.current.toggleLive();
+  }, []);
+  const handleShortcutRelease = useCallback(() => {
+    if (pttLiveRef.current) actionsRef.current.stopTalking();
+  }, []);
+  const handleQuit = useCallback(async () => {
+    await actionsRef.current.stop();
+    const closedByHost = await requestAppQuit();
+    if (!closedByHost) {
+      setIsQuit(true);
+    }
   }, []);
 
   useEffect(() => {
-    bottom.current?.scrollIntoView({ block: "end" });
-  }, [transcripts]);
+    const handleContextMenu = (event: MouseEvent) => event.preventDefault();
+    window.addEventListener("contextmenu", handleContextMenu);
+    return () => window.removeEventListener("contextmenu", handleContextMenu);
+  }, []);
 
-  const button = "rounded-full px-2 py-1 text-xs text-white cursor-pointer";
-  const statusText = error ? `${status}: ${error}` : muted ? "Muted" : status;
-  const empty = transcripts.length === 0;
+  useEffect(() => {
+    if (isQuit || isTauri) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (!isToggleLiveShortcut(event)) return;
+      event.preventDefault();
+      if (event.repeat || shortcutHeld.current) return;
+      shortcutHeld.current = true;
+      handleShortcutPress();
+    };
+    const handleKeyUp = (event: KeyboardEvent) => {
+      if (!shortcutHeld.current) return;
+      if (
+        event.code === "Space" ||
+        event.key === " " ||
+        !(event.shiftKey && (event.ctrlKey || event.metaKey))
+      ) {
+        shortcutHeld.current = false;
+        handleShortcutRelease();
+      }
+    };
+    const handleBlur = () => {
+      if (!shortcutHeld.current) return;
+      shortcutHeld.current = false;
+      handleShortcutRelease();
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    window.addEventListener("keyup", handleKeyUp);
+    window.addEventListener("blur", handleBlur);
+    return () => {
+      window.removeEventListener("keydown", handleKeyDown);
+      window.removeEventListener("keyup", handleKeyUp);
+      window.removeEventListener("blur", handleBlur);
+    };
+  }, [handleShortcutPress, handleShortcutRelease, isQuit, isTauri]);
+
+  useEffect(() => {
+    return listenHostEvents(
+      handleToggleLive,
+      handleShortcutPress,
+      handleShortcutRelease,
+      () => {
+        void handleQuit();
+      }
+    );
+  }, [handleToggleLive, handleShortcutPress, handleShortcutRelease, handleQuit]);
+
+  useEffect(() => {
+    if (!pttLive) return;
+    const release = () => actionsRef.current.stopTalking();
+    window.addEventListener("blur", release);
+    document.addEventListener("visibilitychange", release);
+    return () => {
+      window.removeEventListener("blur", release);
+      document.removeEventListener("visibilitychange", release);
+    };
+  }, [pttLive]);
+
+  useEffect(() => {
+    if (sessionActive) setIsSettingsOpen(false);
+  }, [sessionActive]);
+
+  useEffect(() => {
+    if (!isSettingsOpen) return;
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setIsSettingsOpen(false);
+    };
+
+    window.addEventListener("keydown", handleKeyDown);
+    return () => window.removeEventListener("keydown", handleKeyDown);
+  }, [isSettingsOpen]);
+
+  const handleToggleTranscript = () => {
+    const next = !isTranscriptOpen;
+    setIsTranscriptOpen(next);
+    if (next) setIsSettingsOpen(false);
+  };
+
+  const handleToggleSettings = () => {
+    const next = !isSettingsOpen;
+    setIsSettingsOpen(next);
+    if (next) {
+      setIsTranscriptOpen(false);
+      void refreshDevices(true);
+    }
+  };
+
+  const handlePttPointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (!pttLive || state.muted) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {}
+    holdPointerId.current = event.pointerId;
+    startTalking();
+  };
+
+  const handlePttPointerEnd = (event: React.PointerEvent<HTMLButtonElement>) => {
+    if (holdPointerId.current === event.pointerId) {
+      holdPointerId.current = null;
+      try {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      } catch {}
+    }
+    stopTalking();
+  };
+
+  const handlePttKeyDown = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (!pttLive) return;
+    if (event.key !== " " && event.key !== "Enter") return;
+    event.preventDefault();
+    if (!event.repeat) startTalking();
+  };
+
+  const handlePttKeyUp = (event: React.KeyboardEvent<HTMLButtonElement>) => {
+    if (!pttLive) return;
+    if (event.key !== " " && event.key !== "Enter") return;
+    event.preventDefault();
+    stopTalking();
+  };
+
+  useEffect(() => {
+    if (!isTauri || isQuit) return;
+    const element = mainRef.current;
+    if (!element) return;
+
+    let frame = 0;
+    let lastHeight = 0;
+
+    const syncHeight = () => {
+      const next = Math.ceil(element.getBoundingClientRect().height);
+      if (next < 1 || next === lastHeight) return;
+      lastHeight = next;
+      void resizeWindowHeight(next);
+    };
+
+    const observer = new ResizeObserver(() => {
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(syncHeight);
+    });
+
+    observer.observe(element);
+    syncHeight();
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+      observer.disconnect();
+    };
+  }, [isQuit, isTauri]);
+
+  const handleDragMouseDown = (event: React.MouseEvent<HTMLElement>) => {
+    if (event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    if (!target) return;
+    if (target.closest('button, a, input, select, textarea, [data-no-drag="true"], .no-drag')) {
+      return;
+    }
+    void startWindowDrag();
+  };
+
+  if (isQuit) {
+    return (
+      <main className="relative min-h-screen w-full bg-[#060811] flex items-center justify-center p-4 overflow-hidden">
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute -top-20 left-1/2 -translate-x-1/2 w-[520px] h-[360px] rounded-full bg-[radial-gradient(circle,rgba(255,255,255,0.07)_0%,rgba(255,255,255,0.03)_45%,transparent_72%)] blur-2xl"
+        />
+        <div className="relative w-[300px] rounded-2xl border border-white/[0.14] gemini-glass px-6 py-6 text-center flex flex-col items-center">
+          <SivaIcon size="lg" className="mb-3" />
+          <p className="font-display text-[13px] font-bold tracking-[0.14em] gemini-text-gradient">
+            SIVA
+          </p>
+          <p className="mt-1.5 text-[12.5px] text-[#9AA8C5]">Closed</p>
+          <button
+            type="button"
+            onClick={() => setIsQuit(false)}
+            className="mt-4 inline-flex items-center justify-center px-4 py-1.5 min-h-[34px] rounded-lg bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.12] text-[12.5px] font-medium text-[#F4F6FC] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] whitespace-nowrap cursor-pointer"
+          >
+            Reopen
+          </button>
+        </div>
+      </main>
+    );
+  }
 
   return (
-    <main data-tauri-drag-region="deep" className="flex h-screen flex-col gap-2 bg-zinc-900 px-3 py-2 text-zinc-400">
-      <div className="flex shrink-0 items-center gap-2">
-        <div className={`size-8 shrink-0 rounded-full ${orb[status]}`} />
-        <div className="min-w-0 flex-1">
-          <div className="flex gap-1">
+    <div
+      className={`relative w-full flex justify-center overflow-hidden ${
+        isTauri
+          ? "items-start bg-transparent"
+          : "min-h-screen items-center bg-[#060811] p-4"
+      }`}
+    >
+      {!isTauri && (
+        <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
+          <div className="animate-gemini-aurora absolute top-[24%] left-[28%] w-[440px] h-[440px] rounded-full bg-[radial-gradient(circle,rgba(255,255,255,0.08)_0%,transparent_70%)] blur-3xl" />
+          <div className="animate-gemini-aurora absolute bottom-[22%] right-[26%] w-[460px] h-[420px] rounded-full bg-[radial-gradient(circle,rgba(255,255,255,0.06)_0%,rgba(255,255,255,0.025)_45%,transparent_72%)] blur-3xl [animation-delay:-4s]" />
+        </div>
+      )}
+
+      <main
+        ref={mainRef}
+        onMouseDown={handleDragMouseDown}
+        data-app-state={state.status}
+        data-transcript-open={isTranscriptOpen ? "true" : "false"}
+        aria-label="SIVA voice companion"
+        className={`relative z-10 flex flex-col overflow-hidden gemini-glass border border-white/[0.14] ${
+          isTauri
+            ? "w-screen rounded-2xl"
+            : "w-full max-w-[388px] rounded-[22px]"
+        }`}
+      >
+        <div
+          aria-hidden="true"
+          className={`h-[1.5px] w-full shrink-0 transition-opacity duration-300 ${
+            sessionActive
+              ? "opacity-100 bg-gradient-to-r from-[#4285F4]/80 via-[#9B72CB]/90 to-[#D96570]/75"
+              : state.status === "Error"
+                ? "opacity-100 bg-gradient-to-r from-[#F26D7D]/70 via-[#F26D7D]/95 to-[#F26D7D]/70"
+                : "opacity-40 bg-gradient-to-r from-transparent via-white/30 to-transparent"
+          }`}
+        />
+
+        <header className="flex flex-col shrink-0">
+          <div className="flex items-center justify-between gap-2 px-4 pt-3 pb-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <SivaIcon size="sm" />
+              <h1 className="font-display text-[13px] font-bold tracking-[0.14em] gemini-text-gradient whitespace-nowrap shrink-0 select-none">
+                SIVA
+              </h1>
+              <span className="text-white/20 select-none" aria-hidden="true">
+                ·
+              </span>
+              <StatusIndicator
+                status={state.status}
+                muted={state.muted}
+                errorMessage={state.errorMessage}
+                inline
+              />
+            </div>
+
+            <div className="flex items-center gap-1 shrink-0 no-drag">
+              <button
+                type="button"
+                onClick={handleToggleTranscript}
+                aria-expanded={isTranscriptOpen}
+                aria-controls="siva-transcript-region"
+                aria-label={isTranscriptOpen ? "Hide transcript" : "Show transcript"}
+                title={isTranscriptOpen ? "Hide transcript" : "Show transcript"}
+                className={`h-7 px-2 rounded-lg inline-flex items-center gap-1 text-[11.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] whitespace-nowrap cursor-pointer ${
+                  isTranscriptOpen
+                    ? "bg-white/[0.11] text-[#E8F0FE]"
+                    : "text-[#9AA8C5] hover:text-[#F4F6FC] hover:bg-white/[0.08]"
+                }`}
+              >
+                <span>Transcript</span>
+                {!isTranscriptOpen && state.transcripts.length > 0 && (
+                  <span className="font-mono text-[10.5px] text-[#8AB4F8] tabular-nums">
+                    {state.transcripts.length}
+                  </span>
+                )}
+                <ChevronDown
+                  className={`w-3.5 h-3.5 transition-transform duration-200 ${
+                    isTranscriptOpen ? "rotate-180" : "rotate-0"
+                  }`}
+                  aria-hidden="true"
+                />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleSettings}
+                aria-expanded={isSettingsOpen}
+                aria-controls="siva-settings-region"
+                aria-label={isSettingsOpen ? "Hide settings" : "Show settings"}
+                title="Settings"
+                className={`w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] shrink-0 cursor-pointer ${
+                  isSettingsOpen
+                    ? "bg-white/[0.11] text-[#E8F0FE]"
+                    : "text-[#9AA8C5] hover:text-[#F4F6FC] hover:bg-white/[0.08]"
+                }`}
+              >
+                <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+
+              <button
+                type="button"
+                onClick={handleQuit}
+                aria-label="Quit SIVA"
+                title="Quit"
+                className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-[#8492AF] hover:text-[#FFC2C9] hover:bg-[#F26D7D]/15 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F26D7D] shrink-0 cursor-pointer"
+              >
+                <Power className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+
+          {state.status === "Error" && state.errorMessage && (
+            <p className="px-4 pb-2 text-[12px] leading-snug text-[#FFC2C9] break-words">
+              {state.errorMessage}
+            </p>
+          )}
+        </header>
+
+        <div className="flex flex-col gap-2 px-3.5 pb-3 pt-1 shrink-0 no-drag">
+          <div className="flex items-center gap-2">
+            <VoiceOrb status={state.status} muted={state.muted} audioLevel={audioLevel} compact />
+
+            {pttLive ? (
+              <>
+                <button
+                  type="button"
+                  disabled={state.muted}
+                  onPointerDown={handlePttPointerDown}
+                  onPointerUp={handlePttPointerEnd}
+                  onPointerCancel={handlePttPointerEnd}
+                  onLostPointerCapture={handlePttPointerEnd}
+                  onKeyDown={handlePttKeyDown}
+                  onKeyUp={handlePttKeyUp}
+                  aria-pressed={pttHeld}
+                  aria-label={pttHeld ? "Talking" : "Hold to talk"}
+                  title={state.muted ? "Unmute to talk" : `Hold to talk (hold ${shortcutLabel})`}
+                  className={`flex-1 min-h-[40px] px-4 rounded-xl inline-flex items-center justify-center gap-2 text-[13.5px] font-semibold tracking-[0.01em] transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 select-none touch-none ${
+                    pttHeld
+                      ? "bg-[#4285F4]/28 text-[#E8F0FE] border border-[#7CACF8]/60 focus-visible:outline-[#7CACF8]"
+                      : "gemini-cta text-white active:scale-[0.985] focus-visible:outline-[#7CACF8]"
+                  }`}
+                >
+                  <Mic className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>{pttHeld ? "Talking…" : "Hold to talk"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleToggleLive}
+                  aria-label="Stop voice session"
+                  title="Stop"
+                  className="w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center bg-[#D96570]/16 hover:bg-[#D96570]/24 text-[#FFC2C9] border border-[#D96570]/42 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F26D7D] shrink-0 cursor-pointer"
+                >
+                  <Square className="w-3 h-3 fill-current" aria-hidden="true" />
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={handleToggleLive}
+                disabled={buttonState.disabled}
+                title={
+                  buttonState.label === "Live"
+                    ? `Start Live (${shortcutLabel})`
+                    : buttonState.label === "Stop"
+                      ? `Stop (${shortcutLabel})`
+                      : "Starting session"
+                }
+                aria-label={
+                  buttonState.label === "Live"
+                    ? "Start live voice session"
+                    : buttonState.label === "Stop"
+                      ? "Stop voice session"
+                      : "Starting voice session"
+                }
+                className={`flex-1 min-h-[40px] px-4 rounded-xl inline-flex items-center justify-center gap-2 text-[13.5px] font-semibold tracking-[0.01em] transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed ${
+                  buttonState.label === "Starting"
+                    ? "bg-white/[0.08] text-[#DFD0FA] border border-[#9B72CB]/35 opacity-90"
+                    : buttonState.label === "Stop"
+                      ? "bg-[#D96570]/16 hover:bg-[#D96570]/24 text-[#FFC2C9] border border-[#D96570]/42 focus-visible:outline-[#F26D7D]"
+                      : "gemini-cta text-white active:scale-[0.985] focus-visible:outline-[#7CACF8]"
+                }`}
+              >
+                {buttonState.label === "Starting" ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-siva-spin shrink-0" aria-hidden="true" />
+                ) : buttonState.label === "Stop" ? (
+                  <Square className="w-3 h-3 fill-current shrink-0" aria-hidden="true" />
+                ) : (
+                  <Radio className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                )}
+                <span>{buttonState.label}</span>
+              </button>
+            )}
+
             <button
-              className={`${button} bg-blue-600 disabled:cursor-not-allowed disabled:opacity-50`}
-              onClick={toggleLive}
-              disabled={status === "Starting"}
+              type="button"
+              onClick={handleToggleScreen}
+              aria-pressed={state.screenEnabled}
+              aria-label={state.screenEnabled ? "Turn screen off" : "Turn screen on"}
+              title={state.screenEnabled ? "Screen on" : "Screen off"}
+              className={`w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] shrink-0 cursor-pointer ${
+                state.screenEnabled
+                  ? "bg-[#4285F4]/20 hover:bg-[#4285F4]/28 text-[#8AB4F8] border-[#7CACF8]/45"
+                  : "bg-white/[0.05] hover:bg-white/[0.1] text-[#9AA8C5] border-white/[0.11]"
+              }`}
             >
-              {status === "Starting" ? "Starting" : status === "Stopped" || status === "Error" ? "Live" : "Stop"}
+              {state.screenEnabled ? (
+                <Monitor className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <MonitorOff className="w-4 h-4" aria-hidden="true" />
+              )}
             </button>
-            <button className={`${button} bg-zinc-700`} onClick={toggleScreen}>
-              {screenOn ? "Screen on" : "Screen off"}
-            </button>
+
             <button
-              className={`${button} ${muted ? "bg-amber-600" : "bg-zinc-700"}`}
-              onClick={toggleMute}
-              title="Mute microphone"
+              type="button"
+              onClick={handleToggleMute}
+              aria-pressed={state.muted}
+              aria-label={state.muted ? "Unmute microphone" : "Mute microphone"}
+              title={state.muted ? "Muted — click to unmute" : "Mute"}
+              className={`w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F5B041] shrink-0 cursor-pointer ${
+                state.muted
+                  ? "bg-[#F5B041]/18 hover:bg-[#F5B041]/26 text-[#F5B041] border-[#F5B041]/42"
+                  : "bg-white/[0.05] hover:bg-white/[0.1] text-[#9AA8C5] border-white/[0.11]"
+              }`}
             >
-              {muted ? "Unmute" : "Mute"}
-            </button>
-            <button className={`${button} bg-zinc-700`} onClick={() => invoke("quit")}>
-              Quit
+              {state.muted ? (
+                <MicOff className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <Mic className="w-4 h-4" aria-hidden="true" />
+              )}
             </button>
           </div>
-          <p className={`truncate pt-1 text-[11px] ${error ? "text-amber-400" : ""}`} title={statusText}>
-            {statusText}
+
+          <p className="text-center text-[11px] text-[#8492AF]/85 select-none leading-none">
+            {pttLive ? (
+              <>
+                <span>Hold</span>{" "}
+                <span className="font-mono text-[10.5px] text-[#A8B4CC]">{shortcutLabel}</span>{" "}
+                <span>to talk</span>
+              </>
+            ) : (
+              <span className="font-mono text-[10.5px] text-[#A8B4CC]">{shortcutLabel}</span>
+            )}
+            <span className="mx-1.5 text-white/25" aria-hidden="true">
+              ·
+            </span>
+            <span>Drag anywhere</span>
           </p>
         </div>
-      </div>
-      <section className="flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto rounded-lg bg-zinc-950 p-2 text-xs">
-        {empty && <p className="text-zinc-600">Live transcripts appear here.</p>}
-        {transcripts.map((entry) => (
-          <CaptionLine key={entry.id} entry={entry} />
-        ))}
-        <div ref={bottom} />
-      </section>
-    </main>
+
+        <div
+          className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+            isSettingsOpen ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+          }`}
+          aria-hidden={!isSettingsOpen}
+          inert={!isSettingsOpen}
+        >
+          <div className="overflow-hidden min-h-0">
+            <SettingsPanel
+              mics={mics}
+              micId={micId}
+              onSelectMic={selectMic}
+              speakers={speakers}
+              speakerId={speakerId}
+              onSelectSpeaker={selectSpeaker}
+              speakerSelectionSupported={speakerSelectionSupported}
+              onRefreshDevices={() => refreshDevices(true)}
+              talkMode={talkMode}
+              onSelectTalkMode={selectTalkMode}
+            />
+          </div>
+        </div>
+
+        <div
+          className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
+            isTranscriptOpen ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
+          }`}
+          aria-hidden={!isTranscriptOpen}
+        >
+          <div className="overflow-hidden min-h-0 flex flex-col">
+            <TranscriptPanel
+              transcripts={state.transcripts}
+              isSessionActive={sessionActive}
+              onClear={clearTranscript}
+            />
+          </div>
+        </div>
+      </main>
+    </div>
   );
 }
 ```
@@ -1205,6 +2465,7 @@ uuid = { version = "1", features = ["v4"] }
 
 ```rust
 fn main() {
+    println!("cargo:rerun-if-changed=icons");
     tauri_build::build()
 }
 ```
@@ -1226,6 +2487,7 @@ fn main() {
 
 use std::{
     fs::File,
+    net::TcpListener,
     path::PathBuf,
     process::{Child, Command, Stdio},
     sync::Mutex,
@@ -1237,10 +2499,11 @@ use tauri::{
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
 
-const PORT: u16 = 7860;
+const DEFAULT_PORT: u16 = 7860;
 
 struct Engine {
     token: String,
+    port: u16,
     child: Mutex<Option<Child>>,
 }
 
@@ -1253,7 +2516,7 @@ struct EngineInfo {
 #[tauri::command]
 fn engine_info(engine: State<Engine>) -> EngineInfo {
     EngineInfo {
-        url: format!("http://127.0.0.1:{PORT}"),
+        url: format!("http://127.0.0.1:{}", engine.port),
         token: engine.token.clone(),
     }
 }
@@ -1263,7 +2526,35 @@ fn quit(app: AppHandle) {
     app.exit(0);
 }
 
-fn start_engine(token: &str) -> std::io::Result<Child> {
+#[tauri::command]
+fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    let scale = window.scale_factor().map_err(|e| e.to_string())?;
+    let new_height = (height.clamp(1.0, 2000.0) * scale).round() as u32;
+    let size = window.outer_size().map_err(|e| e.to_string())?;
+    if size.height == new_height {
+        return Ok(());
+    }
+    let position = window.outer_position().map_err(|e| e.to_string())?;
+    let new_y = position.y + size.height as i32 - new_height as i32;
+    window
+        .set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
+            size.width,
+            new_height,
+        )))
+        .map_err(|e| e.to_string())?;
+    window
+        .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            position.x,
+            new_y,
+        )))
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+fn start_engine(token: &str, port: u16) -> std::io::Result<Child> {
     // Development layout: project/desktop/src-tauri. Change this when packaging.
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let python = root.join(if cfg!(windows) {
@@ -1277,7 +2568,7 @@ fn start_engine(token: &str) -> std::io::Result<Child> {
         .arg("-u")
         .arg(root.join("engine/server.py"))
         .env("ENGINE_TOKEN", token)
-        .env("PORT", PORT.to_string())
+        .env("PORT", port.to_string())
         .env("PARENT_PIPE", "1")
         .stdin(Stdio::piped()) // the engine exits when this pipe closes
         .stdout(log.try_clone()?)
@@ -1294,19 +2585,29 @@ pub fn run() {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![engine_info, quit])
+        .invoke_handler(tauri::generate_handler![engine_info, quit, set_window_height])
         .setup(move |app| {
-            let child = start_engine(&token)?;
+            let port = TcpListener::bind("127.0.0.1:0")
+                .and_then(|listener| listener.local_addr())
+                .map(|addr| addr.port())
+                .unwrap_or(DEFAULT_PORT);
+            let child = start_engine(&token, port)?;
             app.manage(Engine {
                 token,
+                port,
                 child: Mutex::new(Some(child)),
             });
 
-            // Ctrl+Shift+Space switches between Live and Stop from any app.
+            // Ctrl+Shift+Space switches Live/Stop, or holds to talk in PTT mode.
             app.global_shortcut()
                 .on_shortcut("CmdOrCtrl+Shift+Space", |app, _shortcut, event| {
-                    if event.state() == ShortcutState::Pressed {
-                        let _ = app.emit("toggle-live", ());
+                    match event.state() {
+                        ShortcutState::Pressed => {
+                            let _ = app.emit("shortcut-down", ());
+                        }
+                        ShortcutState::Released => {
+                            let _ = app.emit("shortcut-up", ());
+                        }
                     }
                 })?;
 
@@ -1373,16 +2674,18 @@ pub fn run() {
       {
         "label": "main",
         "title": "SIVA",
-        "width": 360,
-        "height": 280,
+        "width": 388,
+        "height": 125,
         "resizable": false,
         "decorations": false,
+        "transparent": true,
+        "shadow": false,
         "alwaysOnTop": true,
         "contentProtected": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob: mediastream:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:7860"
+      "csp": "default-src 'self'; script-src 'self' blob:; worker-src 'self' blob:; style-src 'self' 'unsafe-inline'; media-src 'self' blob: mediastream:; connect-src 'self' ipc: http://ipc.localhost http://127.0.0.1:*"
     }
   },
   "bundle": {
@@ -1416,6 +2719,1595 @@ pub fn run() {
 </plist>
 ```
 
+### 8.22 `desktop/src/lib/tauriBridge.ts`
+
+```ts
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+
+interface TauriInternals {
+  invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+}
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: TauriInternals;
+  }
+}
+
+export function isTauriEnvironment(): boolean {
+  return typeof window !== "undefined" && Boolean(window.__TAURI_INTERNALS__?.invoke);
+}
+
+export async function startWindowDrag(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  try {
+    await getCurrentWindow().startDragging();
+  } catch {}
+}
+
+export async function resizeWindowHeight(height: number): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  try {
+    await invoke("set_window_height", { height });
+  } catch {}
+}
+
+export async function requestAppQuit(): Promise<boolean> {
+  if (!isTauriEnvironment()) return false;
+  try {
+    await invoke("quit");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isToggleLiveShortcut(event: KeyboardEvent): boolean {
+  const isSpace = event.code === "Space" || event.key === " ";
+  return isSpace && event.shiftKey && (event.ctrlKey || event.metaKey) && !event.altKey;
+}
+
+export function listenHostEvents(
+  onToggle: () => void,
+  onShortcutDown: () => void,
+  onShortcutUp: () => void,
+  onQuit: () => void
+): () => void {
+  const handleToggle = () => onToggle();
+  const handleShortcutDown = () => onShortcutDown();
+  const handleShortcutUp = () => onShortcutUp();
+  const handleQuit = () => onQuit();
+
+  window.addEventListener("siva:toggle-live", handleToggle);
+  window.addEventListener("siva:shortcut-down", handleShortcutDown);
+  window.addEventListener("siva:shortcut-up", handleShortcutUp);
+  window.addEventListener("siva:quit", handleQuit);
+
+  let disposed = false;
+  const unlisteners: UnlistenFn[] = [];
+
+  const bind = (event: string, handler: () => void) => {
+    if (!isTauriEnvironment()) return;
+    void listen(event, handler)
+      .then((unlisten) => {
+        if (disposed) unlisten();
+        else unlisteners.push(unlisten);
+      })
+      .catch(() => {});
+  };
+
+  bind("toggle-live", handleToggle);
+  bind("shortcut-down", handleShortcutDown);
+  bind("shortcut-up", handleShortcutUp);
+  bind("quit", handleQuit);
+
+  return () => {
+    disposed = true;
+    unlisteners.forEach((unlisten) => unlisten());
+    window.removeEventListener("siva:toggle-live", handleToggle);
+    window.removeEventListener("siva:shortcut-down", handleShortcutDown);
+    window.removeEventListener("siva:shortcut-up", handleShortcutUp);
+    window.removeEventListener("siva:quit", handleQuit);
+  };
+}
+```
+
+### 8.23 `desktop/src/core/session.ts`
+
+```ts
+import {
+  formatLanguageLabel,
+  isSilentReply,
+  sanitizeTranscriptText,
+} from "./transcriptFilter";
+
+export type SessionStatus =
+  | "Stopped"
+  | "Starting"
+  | "Ready"
+  | "Listening"
+  | "Hearing you"
+  | "Thinking"
+  | "Speaking"
+  | "Error";
+
+export type TalkMode = "ptt" | "handsfree";
+
+export type SpeakerRole = "user" | "assistant";
+
+export interface TranscriptEntry {
+  id: string;
+  role: SpeakerRole;
+  text: string;
+  isFinal: boolean;
+  language?: string;
+  interrupted?: boolean;
+  timestamp: number;
+}
+
+export interface SivaSessionState {
+  status: SessionStatus;
+  isReady: boolean;
+  talkMode: TalkMode;
+  pttHeld: boolean;
+  screenEnabled: boolean;
+  muted: boolean;
+  errorMessage: string | null;
+  transcripts: TranscriptEntry[];
+  activeUserEntryId: string | null;
+  activeAssistantEntryId: string | null;
+  activeAssistantRaw: string;
+  nextSequence: number;
+}
+
+export type SessionAction =
+  | { type: "START_REQUESTED"; mode: TalkMode }
+  | { type: "SESSION_READY" }
+  | { type: "STOP_REQUESTED" }
+  | { type: "CLEAR_TRANSCRIPT" }
+  | { type: "SET_PTT_HELD"; held: boolean }
+  | { type: "SET_STATUS"; status: Exclude<SessionStatus, "Error"> }
+  | { type: "ENGINE_ERROR"; message: string }
+  | { type: "TOGGLE_MUTE" }
+  | { type: "SET_MUTED"; muted: boolean }
+  | { type: "TOGGLE_SCREEN" }
+  | { type: "SET_SCREEN"; enabled: boolean }
+  | { type: "USER_INTERIM"; text: string; language?: string; timestamp?: number }
+  | { type: "USER_FINAL"; text: string; language?: string; timestamp?: number }
+  | {
+      type: "ASSISTANT_DELTA";
+      text: string;
+      mode?: "append" | "replace";
+      timestamp?: number;
+    }
+  | { type: "ASSISTANT_FINAL"; text?: string; timestamp?: number }
+  | { type: "ASSISTANT_INTERRUPT" }
+  | { type: "ASSISTANT_SILENT" };
+
+export const INITIAL_SESSION_STATE: SivaSessionState = {
+  status: "Stopped",
+  isReady: false,
+  talkMode: "ptt",
+  pttHeld: false,
+  screenEnabled: false,
+  muted: false,
+  errorMessage: null,
+  transcripts: [],
+  activeUserEntryId: null,
+  activeAssistantEntryId: null,
+  activeAssistantRaw: "",
+  nextSequence: 1,
+};
+
+function restingStatus(state: Pick<SivaSessionState, "talkMode" | "pttHeld">): SessionStatus {
+  if (state.talkMode !== "ptt") return "Listening";
+  return state.pttHeld ? "Hearing you" : "Ready";
+}
+
+export interface SessionButtonState {
+  label: "Live" | "Starting" | "Stop";
+  disabled: boolean;
+  action: "start" | "stop" | "none";
+  isActive: boolean;
+}
+
+export function getSessionButtonState(
+  state: Pick<SivaSessionState, "status" | "isReady">
+): SessionButtonState {
+  if (state.status === "Starting") {
+    return { label: "Starting", disabled: true, action: "none", isActive: false };
+  }
+  if (state.isReady) {
+    return { label: "Stop", disabled: false, action: "stop", isActive: true };
+  }
+  return { label: "Live", disabled: false, action: "start", isActive: false };
+}
+
+export function isSessionRunningOrStarting(
+  state: Pick<SivaSessionState, "status" | "isReady">
+): boolean {
+  return state.status === "Starting" || state.isReady;
+}
+
+export function sessionReducer(
+  state: SivaSessionState,
+  action: SessionAction
+): SivaSessionState {
+  switch (action.type) {
+    case "START_REQUESTED":
+      return {
+        ...state,
+        status: "Starting",
+        isReady: false,
+        talkMode: action.mode,
+        pttHeld: false,
+        errorMessage: null,
+        transcripts: [],
+        activeUserEntryId: null,
+        activeAssistantEntryId: null,
+        activeAssistantRaw: "",
+      };
+
+    case "SESSION_READY":
+      return {
+        ...state,
+        status: restingStatus(state),
+        isReady: true,
+        errorMessage: null,
+      };
+
+    case "STOP_REQUESTED":
+      return {
+        ...state,
+        status: "Stopped",
+        isReady: false,
+        pttHeld: false,
+        muted: false,
+        errorMessage: null,
+        transcripts: [],
+        activeUserEntryId: null,
+        activeAssistantEntryId: null,
+        activeAssistantRaw: "",
+      };
+
+    case "CLEAR_TRANSCRIPT": {
+      const midTurn =
+        state.status === "Hearing you" ||
+        state.status === "Thinking" ||
+        state.status === "Speaking";
+      return {
+        ...state,
+        status: state.isReady && midTurn ? restingStatus(state) : state.status,
+        transcripts: [],
+        activeUserEntryId: null,
+        activeAssistantEntryId: null,
+        activeAssistantRaw: "",
+      };
+    }
+
+    case "SET_PTT_HELD": {
+      if (state.pttHeld === action.held) return state;
+      const status =
+        action.held && state.isReady && state.talkMode === "ptt"
+          ? "Hearing you"
+          : state.status;
+      return { ...state, pttHeld: action.held, status };
+    }
+
+    case "SET_STATUS": {
+      if (!state.isReady && action.status !== "Stopped" && action.status !== "Starting") {
+        return state;
+      }
+      if (action.status === "Thinking" && state.talkMode === "ptt" && state.pttHeld) {
+        return state;
+      }
+      const status = action.status === "Listening" ? restingStatus(state) : action.status;
+      return { ...state, status, errorMessage: null };
+    }
+
+    case "ENGINE_ERROR":
+      return {
+        ...state,
+        status: "Error",
+        isReady: false,
+        errorMessage: action.message.trim() || "Speech engine error.",
+        activeUserEntryId: null,
+        activeAssistantEntryId: null,
+        activeAssistantRaw: "",
+      };
+
+    case "TOGGLE_MUTE":
+      return { ...state, muted: !state.muted };
+
+    case "SET_MUTED":
+      return { ...state, muted: action.muted };
+
+    case "TOGGLE_SCREEN":
+      return { ...state, screenEnabled: !state.screenEnabled };
+
+    case "SET_SCREEN":
+      return { ...state, screenEnabled: action.enabled };
+
+    case "USER_INTERIM": {
+      const cleaned = sanitizeTranscriptText(action.text, { isStreaming: true });
+      if (!cleaned) return state;
+
+      const language = formatLanguageLabel(action.language);
+      const timestamp = action.timestamp ?? Date.now();
+
+      if (state.activeUserEntryId) {
+        return {
+          ...state,
+          status: state.isReady ? "Hearing you" : state.status,
+          transcripts: state.transcripts.map((entry) =>
+            entry.id === state.activeUserEntryId
+              ? {
+                  ...entry,
+                  text: cleaned,
+                  isFinal: false,
+                  language: language ?? entry.language,
+                }
+              : entry
+          ),
+        };
+      }
+
+      const id = `u-${state.nextSequence}`;
+      return {
+        ...state,
+        status: state.isReady ? "Hearing you" : state.status,
+        transcripts: [
+          ...state.transcripts,
+          {
+            id,
+            role: "user",
+            text: cleaned,
+            isFinal: false,
+            language,
+            timestamp,
+          },
+        ],
+        activeUserEntryId: id,
+        nextSequence: state.nextSequence + 1,
+      };
+    }
+
+    case "USER_FINAL": {
+      const cleaned = sanitizeTranscriptText(action.text, { isStreaming: false });
+      const language = formatLanguageLabel(action.language);
+      const timestamp = action.timestamp ?? Date.now();
+
+      if (!cleaned) {
+        if (state.activeUserEntryId) {
+          return {
+            ...state,
+            transcripts: state.transcripts.filter(
+              (entry) => entry.id !== state.activeUserEntryId
+            ),
+            activeUserEntryId: null,
+          };
+        }
+        return state;
+      }
+
+      if (state.activeUserEntryId) {
+        return {
+          ...state,
+          transcripts: state.transcripts.map((entry) =>
+            entry.id === state.activeUserEntryId
+              ? {
+                  ...entry,
+                  text: cleaned,
+                  isFinal: true,
+                  language: language ?? entry.language,
+                }
+              : entry
+          ),
+          activeUserEntryId: null,
+        };
+      }
+
+      const id = `u-${state.nextSequence}`;
+      return {
+        ...state,
+        transcripts: [
+          ...state.transcripts,
+          {
+            id,
+            role: "user",
+            text: cleaned,
+            isFinal: true,
+            language,
+            timestamp,
+          },
+        ],
+        activeUserEntryId: null,
+        nextSequence: state.nextSequence + 1,
+      };
+    }
+
+    case "ASSISTANT_SILENT": {
+      const nextStatus: SessionStatus =
+        state.isReady && state.status === "Thinking" ? restingStatus(state) : state.status;
+      return {
+        ...state,
+        status: nextStatus,
+        transcripts: state.activeAssistantEntryId
+          ? state.transcripts.filter((entry) => entry.id !== state.activeAssistantEntryId)
+          : state.transcripts,
+        activeAssistantEntryId: null,
+        activeAssistantRaw: "",
+      };
+    }
+
+    case "ASSISTANT_DELTA": {
+      const mode = action.mode ?? "append";
+      const nextRaw =
+        mode === "replace" ? action.text : state.activeAssistantRaw + action.text;
+
+      if (isSilentReply(nextRaw)) {
+        return sessionReducer(state, { type: "ASSISTANT_SILENT" });
+      }
+
+      const cleaned = sanitizeTranscriptText(nextRaw, { isStreaming: true });
+      if (!cleaned) {
+        return { ...state, activeAssistantRaw: nextRaw };
+      }
+
+      const timestamp = action.timestamp ?? Date.now();
+      const nextStatus: SessionStatus = state.isReady ? "Speaking" : state.status;
+
+      if (state.activeAssistantEntryId) {
+        return {
+          ...state,
+          status: nextStatus,
+          activeAssistantRaw: nextRaw,
+          transcripts: state.transcripts.map((entry) =>
+            entry.id === state.activeAssistantEntryId
+              ? { ...entry, text: cleaned, isFinal: false }
+              : entry
+          ),
+        };
+      }
+
+      const id = `a-${state.nextSequence}`;
+      return {
+        ...state,
+        status: nextStatus,
+        transcripts: [
+          ...state.transcripts,
+          {
+            id,
+            role: "assistant",
+            text: cleaned,
+            isFinal: false,
+            timestamp,
+          },
+        ],
+        activeAssistantEntryId: id,
+        activeAssistantRaw: nextRaw,
+        nextSequence: state.nextSequence + 1,
+      };
+    }
+
+    case "ASSISTANT_FINAL": {
+      const nextRaw =
+        action.text !== undefined ? action.text : state.activeAssistantRaw;
+
+      if (!nextRaw.trim() || isSilentReply(nextRaw)) {
+        const nextStatus: SessionStatus = state.isReady ? restingStatus(state) : state.status;
+        return {
+          ...state,
+          status: nextStatus,
+          transcripts: state.activeAssistantEntryId
+            ? state.transcripts.filter((entry) => entry.id !== state.activeAssistantEntryId)
+            : state.transcripts,
+          activeAssistantEntryId: null,
+          activeAssistantRaw: "",
+        };
+      }
+
+      const cleaned = sanitizeTranscriptText(nextRaw, { isStreaming: false });
+      if (!cleaned) {
+        const nextStatus: SessionStatus =
+          state.isReady && state.status === "Thinking" ? restingStatus(state) : state.status;
+        return {
+          ...state,
+          status: nextStatus,
+          transcripts: state.activeAssistantEntryId
+            ? state.transcripts.filter((entry) => entry.id !== state.activeAssistantEntryId)
+            : state.transcripts,
+          activeAssistantEntryId: null,
+          activeAssistantRaw: "",
+        };
+      }
+
+      const timestamp = action.timestamp ?? Date.now();
+      const nextStatus: SessionStatus = state.isReady ? restingStatus(state) : state.status;
+
+      if (state.activeAssistantEntryId) {
+        return {
+          ...state,
+          status: nextStatus,
+          transcripts: state.transcripts.map((entry) =>
+            entry.id === state.activeAssistantEntryId
+              ? { ...entry, text: cleaned, isFinal: true }
+              : entry
+          ),
+          activeAssistantEntryId: null,
+          activeAssistantRaw: "",
+        };
+      }
+
+      const id = `a-${state.nextSequence}`;
+      return {
+        ...state,
+        status: nextStatus,
+        transcripts: [
+          ...state.transcripts,
+          {
+            id,
+            role: "assistant",
+            text: cleaned,
+            isFinal: true,
+            timestamp,
+          },
+        ],
+        activeAssistantEntryId: null,
+        activeAssistantRaw: "",
+        nextSequence: state.nextSequence + 1,
+      };
+    }
+
+    case "ASSISTANT_INTERRUPT": {
+      if (!state.activeAssistantEntryId) {
+        return { ...state, activeAssistantRaw: "" };
+      }
+
+      return {
+        ...state,
+        transcripts: state.transcripts.map((entry) =>
+          entry.id === state.activeAssistantEntryId
+            ? { ...entry, isFinal: true, interrupted: true }
+            : entry
+        ),
+        activeAssistantEntryId: null,
+        activeAssistantRaw: "",
+      };
+    }
+
+    default:
+      return state;
+  }
+}
+```
+
+### 8.24 `desktop/src/core/transcriptFilter.ts`
+
+```ts
+const BLOCKED_TAGS = ["[SCREEN]", "[SILENT]"] as const;
+
+const BLOCKED_TAG_REGEX = /\[\s*(?:SCREEN|SILENT)\s*\]/gi;
+
+export function containsSilentMarker(raw: string): boolean {
+  return /\[\s*SILENT\s*\]/i.test(raw);
+}
+
+export function containsScreenMarker(raw: string): boolean {
+  return /\[\s*SCREEN\s*\]/i.test(raw);
+}
+
+export function sanitizeTranscriptText(
+  raw: string,
+  options: { isStreaming?: boolean } = {}
+): string {
+  if (!raw) return "";
+
+  let cleaned = raw.replace(BLOCKED_TAG_REGEX, " ");
+
+  if (options.isStreaming) {
+    const lastOpenBracket = cleaned.lastIndexOf("[");
+    if (lastOpenBracket !== -1 && lastOpenBracket >= cleaned.length - 9) {
+      const tail = cleaned.slice(lastOpenBracket).toUpperCase();
+      const matchesPrefix = BLOCKED_TAGS.some(
+        (tag) => tag.startsWith(tail) && tail.length < tag.length
+      );
+      if (matchesPrefix) {
+        cleaned = cleaned.slice(0, lastOpenBracket);
+      }
+    }
+  }
+
+  return cleaned.replace(/[ \t]{2,}/g, " ").replace(/\n{3,}/g, "\n\n").trim();
+}
+
+export function isSilentReply(raw: string): boolean {
+  const sanitized = sanitizeTranscriptText(raw, { isStreaming: false });
+  return containsSilentMarker(raw) && sanitized.length === 0;
+}
+
+export function formatLanguageLabel(language?: string | null): string | undefined {
+  if (!language) return undefined;
+  const normalized = language.trim();
+  if (!normalized) return undefined;
+
+  const knownMap: Record<string, string> = {
+    en: "English",
+    "en-us": "English",
+    "en-gb": "English",
+    "en-in": "English",
+    hi: "Hindi",
+    "hi-in": "Hindi",
+    es: "Spanish",
+    "es-es": "Spanish",
+    "es-mx": "Spanish",
+    fr: "French",
+    "fr-fr": "French",
+    de: "German",
+    "de-de": "German",
+    it: "Italian",
+    pt: "Portuguese",
+    "pt-br": "Portuguese",
+    ja: "Japanese",
+    ko: "Korean",
+    zh: "Chinese",
+    "zh-cn": "Chinese",
+    "zh-tw": "Chinese",
+    ar: "Arabic",
+    ru: "Russian",
+    mr: "Marathi",
+    "mr-in": "Marathi",
+    ta: "Tamil",
+    "ta-in": "Tamil",
+    te: "Telugu",
+    "te-in": "Telugu",
+    bn: "Bengali",
+    "bn-in": "Bengali",
+    gu: "Gujarati",
+    "gu-in": "Gujarati",
+    kn: "Kannada",
+    "kn-in": "Kannada",
+    ml: "Malayalam",
+    "ml-in": "Malayalam",
+    pa: "Punjabi",
+    "pa-in": "Punjabi",
+    nl: "Dutch",
+    sv: "Swedish",
+    pl: "Polish",
+    tr: "Turkish",
+    vi: "Vietnamese",
+    id: "Indonesian",
+    th: "Thai",
+  };
+
+  const mapped = knownMap[normalized.toLowerCase()];
+  if (mapped) return mapped;
+
+  if (normalized.length > 3) {
+    return normalized.charAt(0).toUpperCase() + normalized.slice(1);
+  }
+  return normalized.toUpperCase();
+}
+```
+
+### 8.25 `desktop/src/components/VoiceOrb.tsx`
+
+```tsx
+import { useEffect, useRef } from "react";
+import type { SessionStatus } from "../core/session";
+
+interface VoiceOrbProps {
+  status: SessionStatus;
+  muted: boolean;
+  audioLevel: number;
+  compact?: boolean;
+}
+
+interface Palette {
+  primary: string;
+  secondary: string;
+  accent: string;
+  core: string;
+  ringAlpha: number;
+}
+
+function getPalette(status: SessionStatus, muted: boolean): Palette {
+  if (status === "Error") {
+    return {
+      primary: "242, 109, 125",
+      secondary: "255, 165, 174",
+      accent: "255, 200, 205",
+      core: "30, 8, 14",
+      ringAlpha: 0.76,
+    };
+  }
+  if (muted && status !== "Stopped" && status !== "Starting") {
+    return {
+      primary: "245, 176, 65",
+      secondary: "253, 210, 120",
+      accent: "255, 230, 170",
+      core: "24, 16, 6",
+      ringAlpha: 0.54,
+    };
+  }
+  switch (status) {
+    case "Starting":
+    case "Thinking":
+      return {
+        primary: "155, 114, 203",
+        secondary: "124, 172, 248",
+        accent: "180, 160, 255",
+        core: "14, 12, 34",
+        ringAlpha: 0.76,
+      };
+    case "Hearing you":
+      return {
+        primary: "66, 133, 244",
+        secondary: "155, 114, 203",
+        accent: "124, 220, 255",
+        core: "8, 16, 36",
+        ringAlpha: 0.9,
+      };
+    case "Speaking":
+      return {
+        primary: "124, 172, 248",
+        secondary: "190, 120, 220",
+        accent: "140, 215, 255",
+        core: "14, 10, 34",
+        ringAlpha: 0.92,
+      };
+    case "Ready":
+      return {
+        primary: "66, 133, 244",
+        secondary: "155, 114, 203",
+        accent: "124, 220, 255",
+        core: "8, 16, 36",
+        ringAlpha: 0.5,
+      };
+    case "Listening":
+      return {
+        primary: "66, 133, 244",
+        secondary: "155, 114, 203",
+        accent: "124, 220, 255",
+        core: "8, 16, 36",
+        ringAlpha: 0.72,
+      };
+    case "Stopped":
+    default:
+      return {
+        primary: "120, 140, 180",
+        secondary: "90, 100, 140",
+        accent: "150, 170, 210",
+        core: "10, 14, 24",
+        ringAlpha: 0.36,
+      };
+  }
+}
+
+export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOrbProps) {
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stateRef = useRef({ status, muted, audioLevel, compact });
+  const drawNowRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    stateRef.current = { status, muted, audioLevel, compact };
+  }, [status, muted, audioLevel, compact]);
+
+  useEffect(() => {
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    if (prefersReducedMotion) drawNowRef.current?.();
+  }, [status, muted, audioLevel, compact]);
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+
+    let rafId = 0;
+    let smoothLevel = 0;
+    let phase = 0;
+
+    const draw = (timestamp: number) => {
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const rect = canvas.getBoundingClientRect();
+      const width = Math.max(rect.width, 32);
+      const height = Math.max(rect.height, 32);
+
+      if (
+        canvas.width !== Math.round(width * dpr) ||
+        canvas.height !== Math.round(height * dpr)
+      ) {
+        canvas.width = Math.round(width * dpr);
+        canvas.height = Math.round(height * dpr);
+      }
+
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      const {
+        status: currentStatus,
+        muted: isMuted,
+        audioLevel: targetLevel,
+        compact: isCompact,
+      } = stateRef.current;
+      const palette = getPalette(currentStatus, isMuted);
+
+      const isActiveSpeech =
+        !isMuted && (currentStatus === "Speaking" || currentStatus === "Hearing you");
+      const isProcessing = currentStatus === "Starting" || currentStatus === "Thinking";
+      const isListening = !isMuted && currentStatus === "Listening";
+      const isReady = !isMuted && currentStatus === "Ready";
+      const isStopped = currentStatus === "Stopped";
+      const isError = currentStatus === "Error";
+
+      const baseTarget = isActiveSpeech
+        ? Math.max(0.24, targetLevel)
+        : isListening
+          ? Math.max(0.04, targetLevel)
+          : isProcessing
+            ? 0.14
+            : isReady
+              ? 0.04
+              : 0.02;
+
+      if (prefersReducedMotion) {
+        smoothLevel = baseTarget;
+      } else {
+        const rate = baseTarget > smoothLevel ? 0.26 : 0.075;
+        smoothLevel += (baseTarget - smoothLevel) * rate;
+        phase = timestamp * 0.001;
+      }
+
+      const cx = width / 2;
+      const cy = height / 2;
+      const minDim = Math.min(width, height);
+      const orbRadius =
+        minDim *
+        (isCompact ? 0.36 : 0.3) *
+        (1 + smoothLevel * (isActiveSpeech ? 0.06 : 0.03));
+      const breathe = Math.sin(phase * 1.8) * 0.5 + 0.5;
+      const energy = isActiveSpeech
+        ? 1
+        : isListening
+          ? 0.75
+          : isProcessing
+            ? 0.9
+            : isReady
+              ? 0.35
+              : 0.2;
+      const waveSpeed = phase * (0.8 + energy * 1.1);
+
+      const auraStrength = isStopped ? 0.5 : isMuted ? 0.7 : isError ? 0.8 : 1;
+      const auraRadius = minDim * 0.5;
+      const aura = ctx.createRadialGradient(cx, cy, orbRadius * 0.65, cx, cy, auraRadius);
+      aura.addColorStop(
+        0,
+        `rgba(${palette.primary}, ${(0.22 + smoothLevel * 0.24) * auraStrength})`
+      );
+      aura.addColorStop(
+        0.55,
+        `rgba(${palette.secondary}, ${(0.08 + smoothLevel * 0.1) * auraStrength})`
+      );
+      aura.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = aura;
+      ctx.beginPath();
+      ctx.arc(cx, cy, auraRadius, 0, Math.PI * 2);
+      ctx.fill();
+
+      if (!isStopped && !isError && !isMuted) {
+        if (isActiveSpeech || isListening) {
+          const rippleCount = isCompact ? 2 : 3;
+          for (let i = 0; i < rippleCount; i++) {
+            const t = (phase * (0.35 + energy * 0.25) + i / rippleCount) % 1;
+            const ringRadius = orbRadius * (1.04 + t * (isCompact ? 0.22 : 0.5));
+            const alpha = (1 - t) * (0.24 + smoothLevel * 0.26);
+            ctx.strokeStyle = `rgba(${i % 2 === 0 ? palette.accent : palette.secondary}, ${alpha})`;
+            ctx.lineWidth = isCompact ? 1 : 1.4;
+            ctx.beginPath();
+            ctx.arc(cx, cy, ringRadius, 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        } else if (isReady) {
+          ctx.strokeStyle = `rgba(${palette.accent}, ${0.16 + breathe * 0.16})`;
+          ctx.lineWidth = isCompact ? 1 : 1.3;
+          ctx.beginPath();
+          ctx.arc(cx, cy, orbRadius * 1.12, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+      }
+
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, orbRadius, 0, Math.PI * 2);
+      ctx.clip();
+
+      const baseGrad = ctx.createLinearGradient(cx, cy - orbRadius, cx, cy + orbRadius);
+      baseGrad.addColorStop(0, `rgba(${palette.core}, 0.98)`);
+      baseGrad.addColorStop(0.58, `rgba(${palette.core}, 0.92)`);
+      baseGrad.addColorStop(1, `rgba(${palette.primary}, 0.3)`);
+      ctx.fillStyle = baseGrad;
+      ctx.fillRect(cx - orbRadius, cy - orbRadius, orbRadius * 2, orbRadius * 2);
+
+      const waveAmplitude = orbRadius * (0.15 + smoothLevel * 0.22);
+      const waveBase = cy + orbRadius * (0.12 - smoothLevel * 0.18);
+      const waveStrength = isStopped ? 0.35 : isMuted ? 0.55 : isError ? 0.7 : 1;
+
+      const drawWave = (
+        baseOffset: number,
+        ampScale: number,
+        alphaScale: number,
+        blur: number
+      ) => {
+        const baseY = waveBase + orbRadius * baseOffset;
+        const amp = waveAmplitude * ampScale;
+        const steps = 28;
+        const left = cx - orbRadius * 1.08;
+        const right = cx + orbRadius * 1.08;
+        ctx.save();
+        ctx.beginPath();
+        for (let i = 0; i <= steps; i++) {
+          const t = i / steps;
+          const x = left + (right - left) * t;
+          const nx = (x - cx) / orbRadius;
+          const y =
+            baseY +
+            Math.sin(nx * 2.4 + waveSpeed) * amp +
+            Math.sin(nx * 4.1 - waveSpeed * 0.7 + 1.3) * amp * 0.45 +
+            Math.sin(nx * 1.3 + waveSpeed * 0.4 + 2.1) * amp * 0.3;
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        ctx.lineTo(right, cy + orbRadius * 1.15);
+        ctx.lineTo(left, cy + orbRadius * 1.15);
+        ctx.closePath();
+        const grad = ctx.createLinearGradient(cx - orbRadius, cy, cx + orbRadius, cy);
+        grad.addColorStop(0, `rgba(${palette.accent}, ${0.04 * alphaScale})`);
+        grad.addColorStop(0.28, `rgba(${palette.accent}, ${0.86 * alphaScale})`);
+        grad.addColorStop(0.55, `rgba(${palette.primary}, ${0.8 * alphaScale})`);
+        grad.addColorStop(0.82, `rgba(${palette.secondary}, ${0.76 * alphaScale})`);
+        grad.addColorStop(1, `rgba(${palette.secondary}, ${0.06 * alphaScale})`);
+        ctx.fillStyle = grad;
+        if (blur > 0) {
+          ctx.shadowColor = `rgba(${palette.accent}, ${0.5 * alphaScale})`;
+          ctx.shadowBlur = blur;
+        }
+        ctx.fill();
+        ctx.restore();
+      };
+
+      drawWave(-0.08, 1.3, 0.28 * waveStrength, orbRadius * 0.55);
+      drawWave(0.04, 1.1, 0.45 * waveStrength, orbRadius * 0.35);
+      drawWave(0.2, 1, 0.9 * waveStrength, orbRadius * 0.22);
+
+      ctx.save();
+      ctx.globalCompositeOperation = "screen";
+      const bottomGlow = ctx.createRadialGradient(
+        cx - orbRadius * 0.12,
+        cy + orbRadius * 0.58,
+        0,
+        cx - orbRadius * 0.12,
+        cy + orbRadius * 0.58,
+        orbRadius * 0.9
+      );
+      bottomGlow.addColorStop(
+        0,
+        `rgba(${palette.accent}, ${(0.3 + smoothLevel * 0.25) * waveStrength})`
+      );
+      bottomGlow.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = bottomGlow;
+      ctx.fillRect(cx - orbRadius, cy - orbRadius, orbRadius * 2, orbRadius * 2);
+      ctx.restore();
+
+      const topShade = ctx.createLinearGradient(cx, cy - orbRadius, cx, cy + orbRadius);
+      topShade.addColorStop(0, "rgba(3, 6, 14, 0.55)");
+      topShade.addColorStop(0.45, "rgba(3, 6, 14, 0.12)");
+      topShade.addColorStop(1, "rgba(3, 6, 14, 0)");
+      ctx.fillStyle = topShade;
+      ctx.fillRect(cx - orbRadius, cy - orbRadius, orbRadius * 2, orbRadius * 2);
+
+      ctx.restore();
+
+      ctx.strokeStyle = `rgba(${palette.accent}, ${palette.ringAlpha * (0.55 + smoothLevel * 0.35)})`;
+      ctx.lineWidth = isCompact ? 1.1 : 1.6;
+      ctx.beginPath();
+      ctx.arc(cx, cy, orbRadius, 0, Math.PI * 2);
+      ctx.stroke();
+
+      ctx.strokeStyle = `rgba(255, 255, 255, ${isStopped || isMuted ? 0.08 : 0.18})`;
+      ctx.lineWidth = isCompact ? 0.7 : 1;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.arc(cx, cy, orbRadius * 0.86, Math.PI * 1.06, Math.PI * 1.54);
+      ctx.stroke();
+
+      if (isProcessing) {
+        ctx.strokeStyle = `rgba(${palette.accent}, 0.9)`;
+        ctx.lineWidth = isCompact ? 1.6 : 2.2;
+        ctx.lineCap = "round";
+        const arcStart = phase * 2.8;
+        ctx.beginPath();
+        ctx.arc(cx, cy, orbRadius * 1.1, arcStart, arcStart + Math.PI * 0.7);
+        ctx.stroke();
+      }
+
+      if (!prefersReducedMotion) {
+        rafId = window.requestAnimationFrame(draw);
+      }
+    };
+
+    drawNowRef.current = () => draw(performance.now());
+    rafId = window.requestAnimationFrame(draw);
+    return () => {
+      drawNowRef.current = null;
+      window.cancelAnimationFrame(rafId);
+    };
+  }, []);
+
+  return (
+    <div
+      className={
+        compact
+          ? "relative flex items-center justify-center w-10 h-10 shrink-0 select-none pointer-events-none"
+          : "relative flex items-center justify-center w-full max-w-[260px] aspect-square mx-auto select-none pointer-events-none"
+      }
+      data-testid="voice-orb"
+      data-status={status}
+      data-muted={muted ? "true" : "false"}
+    >
+      <canvas ref={canvasRef} className="w-full h-full block" aria-hidden="true" />
+    </div>
+  );
+}
+```
+
+### 8.26 `desktop/src/components/StatusIndicator.tsx`
+
+```tsx
+import { AlertCircle, AudioLines, Ear, Loader2, MicOff, Square } from "lucide-react";
+import type { SessionStatus } from "../core/session";
+
+interface StatusIndicatorProps {
+  status: SessionStatus;
+  muted: boolean;
+  errorMessage: string | null;
+  inline?: boolean;
+}
+
+const STATUS_META: Record<SessionStatus, { colorClass: string; textClass: string }> = {
+  Stopped: { colorClass: "text-[#8492AF]", textClass: "text-[#A8B4CC]" },
+  Starting: { colorClass: "text-[#B28CE6]", textClass: "text-[#DFD0FA]" },
+  Ready: { colorClass: "text-[#8AB4F8]", textClass: "text-[#DCE6F7]" },
+  Listening: { colorClass: "text-[#7CACF8]", textClass: "text-[#ECF1FB]" },
+  "Hearing you": { colorClass: "text-[#8AB4F8]", textClass: "text-[#E8F0FE]" },
+  Thinking: { colorClass: "text-[#C49CF7]", textClass: "text-[#EFE6FC]" },
+  Speaking: { colorClass: "text-[#E49AA2]", textClass: "text-[#FDECEF]" },
+  Error: { colorClass: "text-[#F26D7D]", textClass: "text-[#FFC2C9]" },
+};
+
+function IndicatorGlyph({ status, muted }: { status: SessionStatus; muted: boolean }) {
+  if (status === "Error") {
+    return <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />;
+  }
+  if (status === "Starting") {
+    return <Loader2 className="w-3.5 h-3.5 shrink-0 animate-siva-spin" aria-hidden="true" />;
+  }
+  if (muted && status !== "Stopped") {
+    return <MicOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />;
+  }
+  if (status === "Thinking") {
+    return (
+      <span
+        className="w-3 h-3 rounded-full border-[1.75px] border-current border-t-transparent animate-siva-spin shrink-0"
+        aria-hidden="true"
+      />
+    );
+  }
+  if (status === "Hearing you") {
+    return <Ear className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />;
+  }
+  if (status === "Speaking") {
+    return <AudioLines className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />;
+  }
+  if (status === "Ready") {
+    return (
+      <span
+        className="w-2 h-2 rounded-full border-[1.5px] border-current shrink-0"
+        aria-hidden="true"
+      />
+    );
+  }
+  if (status === "Listening") {
+    return (
+      <span className="w-2 h-2 rounded-full bg-current animate-siva-breathe shrink-0" aria-hidden="true" />
+    );
+  }
+  return <Square className="w-2 h-2 fill-current opacity-65 shrink-0" aria-hidden="true" />;
+}
+
+export function StatusIndicator({
+  status,
+  muted,
+  errorMessage,
+  inline = false,
+}: StatusIndicatorProps) {
+  const meta = STATUS_META[status];
+  const effectiveColor =
+    muted && status !== "Stopped" && status !== "Error" ? "text-[#F5B041]" : meta.colorClass;
+
+  return (
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid="status-line"
+      className={
+        inline
+          ? "flex items-center gap-1.5 min-w-0 text-[12px] font-medium tracking-[0.01em] whitespace-nowrap"
+          : "flex flex-col items-center text-center gap-1.5 min-h-[44px] px-4"
+      }
+    >
+      <div
+        className={`flex items-center gap-1.5 ${
+          inline ? "truncate" : "justify-center text-[14px] font-medium"
+        }`}
+      >
+        <span className={`flex items-center justify-center shrink-0 ${effectiveColor}`}>
+          <IndicatorGlyph status={status} muted={muted} />
+        </span>
+        <span className={meta.textClass}>{status}</span>
+        {muted && (
+          <>
+            <span className="text-[#56637E]" aria-hidden="true">
+              ·
+            </span>
+            <span className="text-[#F5B041]">Muted</span>
+          </>
+        )}
+      </div>
+
+      {!inline && status === "Error" && errorMessage && (
+        <p className="text-[12px] leading-snug text-[#FFC2C9] max-w-[290px]">{errorMessage}</p>
+      )}
+    </div>
+  );
+}
+```
+
+### 8.27 `desktop/src/components/TranscriptPanel.tsx`
+
+```tsx
+import { useEffect, useRef } from "react";
+import { AudioWaveform, Trash2 } from "lucide-react";
+import type { TranscriptEntry } from "../core/session";
+
+interface TranscriptPanelProps {
+  transcripts: TranscriptEntry[];
+  isSessionActive: boolean;
+  onClear: () => void;
+}
+
+export function TranscriptPanel({ transcripts, isSessionActive, onClear }: TranscriptPanelProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
+
+  const lastEntry = transcripts[transcripts.length - 1];
+  const scrollTrigger = `${transcripts.length}:${lastEntry?.text.length ?? 0}:${lastEntry?.isFinal ?? ""}`;
+
+  useEffect(() => {
+    const container = scrollContainerRef.current;
+    const anchor = bottomAnchorRef.current;
+    if (!container || !anchor) return;
+
+    const distanceFromBottom =
+      container.scrollHeight - container.scrollTop - container.clientHeight;
+    if (distanceFromBottom < 180 || transcripts.length <= 2) {
+      anchor.scrollIntoView({ behavior: "smooth", block: "end" });
+    }
+  }, [scrollTrigger, transcripts.length]);
+
+  return (
+    <section
+      id="siva-transcript-region"
+      aria-label="Conversation transcript"
+      className="flex flex-col min-h-0 flex-1 border-t border-white/[0.08]"
+    >
+      <div className="flex items-center justify-between gap-2 pl-4 pr-2.5 pt-2 pb-1.5">
+        <span className="text-[11px] font-medium tracking-[0.02em] text-[#8492AF] select-none">
+          Conversation
+        </span>
+        <button
+          type="button"
+          onClick={onClear}
+          disabled={!isSessionActive && transcripts.length === 0}
+          aria-label="Clear transcript"
+          title="Clear transcript without stopping"
+          className="no-drag h-6 px-2 rounded-md inline-flex items-center gap-1 text-[11px] font-medium text-[#9AA8C5] hover:text-[#F4F6FC] hover:bg-white/[0.08] disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-[#9AA8C5] disabled:cursor-not-allowed transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] whitespace-nowrap cursor-pointer"
+        >
+          <Trash2 className="w-3 h-3" aria-hidden="true" />
+          <span>Clear</span>
+        </button>
+      </div>
+      <div
+        ref={scrollContainerRef}
+        role="log"
+        aria-live="polite"
+        aria-relevant="additions text"
+        className="transcript-scroll no-drag flex-1 overflow-y-auto px-4 py-4 min-h-[164px] max-h-[290px] [mask-image:linear-gradient(to_bottom,transparent_0%,black_14px,black_calc(100%-14px),transparent_100%)]"
+        data-testid="transcript-panel"
+      >
+        {transcripts.length === 0 ? (
+          <div className="h-full min-h-[128px] flex flex-col items-center justify-center text-center px-3">
+            <AudioWaveform className="w-4 h-4 text-[#7CACF8]/55 mb-2" aria-hidden="true" />
+            <p className="text-[13px] font-medium text-[#C5D0E6]">
+              {isSessionActive ? "Listening for speech…" : "No transcript yet"}
+            </p>
+            <p className="mt-0.5 text-[12px] text-[#8492AF]">
+              {isSessionActive
+                ? "Speech appears here in real time."
+                : "Press Live or Ctrl+Shift+Space."}
+            </p>
+          </div>
+        ) : (
+          <div className="flex flex-col divide-y divide-white/[0.07]">
+            {transcripts.map((entry) => {
+              const isUser = entry.role === "user";
+
+              return (
+                <article
+                  key={entry.id}
+                  data-role={entry.role}
+                  data-final={entry.isFinal ? "true" : "false"}
+                  data-interrupted={entry.interrupted ? "true" : "false"}
+                  className="py-2.5 first:pt-0.5 last:pb-1"
+                >
+                  <div className="flex items-center flex-wrap gap-x-1.5 text-[11px] mb-1">
+                    <span
+                      className={`font-semibold tracking-[0.01em] ${
+                        isUser ? "text-[#E8EEFA]" : "gemini-text-gradient"
+                      }`}
+                    >
+                      {isUser ? "You" : "SIVA"}
+                    </span>
+
+                    {isUser && entry.language && (
+                      <>
+                        <span className="text-[#56637E]" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="font-mono text-[10.5px] text-[#9AA8C5]">
+                          {entry.language}
+                        </span>
+                      </>
+                    )}
+
+                    {!entry.isFinal && (
+                      <>
+                        <span className="text-[#56637E]" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="text-[#8AB4F8]">
+                          {isUser ? "Interim" : "Streaming"}
+                        </span>
+                      </>
+                    )}
+
+                    {entry.interrupted && (
+                      <>
+                        <span className="text-[#56637E]" aria-hidden="true">
+                          ·
+                        </span>
+                        <span className="text-[#F5B041]">Interrupted</span>
+                      </>
+                    )}
+                  </div>
+
+                  <p
+                    className={`text-[13.5px] leading-[1.54] whitespace-pre-wrap break-words ${
+                      entry.isFinal ? "text-[#F4F6FC]" : "text-[#CDD6EA]"
+                    }`}
+                  >
+                    {entry.text}
+                    {!entry.isFinal && (
+                      <span
+                        className="inline-block w-[2px] h-[0.95em] ml-1 align-[-0.1em] rounded-full bg-gradient-to-b from-[#7CACF8] to-[#9B72CB] animate-siva-breathe"
+                        aria-hidden="true"
+                      />
+                    )}
+                  </p>
+                </article>
+              );
+            })}
+            <div ref={bottomAnchorRef} className="h-0.5 shrink-0" aria-hidden="true" />
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+```
+
+### 8.28 `desktop/src/components/SivaIcon.tsx`
+
+```tsx
+import { useId } from "react";
+
+interface SivaIconProps {
+  size?: "sm" | "md" | "lg";
+  className?: string;
+}
+
+const SIZE_MAP = {
+  sm: "w-5 h-5 rounded-[6px]",
+  md: "w-7 h-7 rounded-[8px]",
+  lg: "w-12 h-12 rounded-[14px]",
+} as const;
+
+export function SivaIcon({ size = "sm", className = "" }: SivaIconProps) {
+  const uid = useId().replace(/:/g, "");
+  const bgId = `siva-bg-${uid}`;
+  const gradId = `siva-grad-${uid}`;
+
+  return (
+    <span
+      className={`relative inline-flex items-center justify-center overflow-hidden shrink-0 shadow-[0_2px_10px_-2px_rgba(0,0,0,0.55)] ${SIZE_MAP[size]} ${className}`}
+    >
+      <svg viewBox="0 0 64 64" fill="none" className="w-full h-full" aria-hidden="true">
+        <defs>
+          <linearGradient id={bgId} x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#0E1325" />
+            <stop offset="100%" stopColor="#090B14" />
+          </linearGradient>
+          <linearGradient id={gradId} x1="10" y1="14" x2="54" y2="50" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#4285F4" />
+            <stop offset="52%" stopColor="#9B72CB" />
+            <stop offset="100%" stopColor="#D96570" />
+          </linearGradient>
+        </defs>
+        <rect width="64" height="64" rx="16" fill={`url(#${bgId})`} />
+        <rect
+          x="0.75"
+          y="0.75"
+          width="62.5"
+          height="62.5"
+          rx="15.25"
+          stroke="white"
+          strokeOpacity="0.14"
+          strokeWidth="1.5"
+        />
+        <path
+          d="M32 10L37.6 26.4L54 32L37.6 37.6L32 54L26.4 37.6L10 32L26.4 26.4L32 10Z"
+          fill={`url(#${gradId})`}
+          fillOpacity="0.88"
+        />
+        <path
+          d="M21.5 18.5C19.2 22.8 18 27.3 18 32C18 36.7 19.2 41.2 21.5 45.5"
+          stroke="#E8F0FE"
+          strokeOpacity="0.78"
+          strokeWidth="2.4"
+          strokeLinecap="round"
+        />
+        <path
+          d="M42.5 18.5C44.8 22.8 46 27.3 46 32C46 36.7 44.8 41.2 42.5 45.5"
+          stroke="#FDECEF"
+          strokeOpacity="0.78"
+          strokeWidth="2.4"
+          strokeLinecap="round"
+        />
+        <path
+          d="M15.5 23C14 25.8 13.2 28.9 13.2 32C13.2 35.1 14 38.2 15.5 41"
+          stroke="#8AB4F8"
+          strokeOpacity="0.6"
+          strokeWidth="2"
+          strokeLinecap="round"
+        />
+        <path
+          d="M48.5 23C50 25.8 50.8 28.9 50.8 32C50.8 35.1 50 38.2 48.5 41"
+          stroke="#E49AA2"
+          strokeOpacity="0.6"
+          strokeWidth="2"
+          strokeLinecap="round"
+        />
+      </svg>
+    </span>
+  );
+}
+```
+
+The app icon SVG lives at `desktop/src/assets/images/siva-icon.svg` (from the reference UI). `SivaIcon.tsx` inlines the same artwork, and the Tauri bundle icons in `desktop/src-tauri/icons/` are generated from that SVG with `npm run tauri icon src/assets/images/siva-icon.svg`.
+
+### 8.29 `desktop/src/components/SettingsPanel.tsx`
+
+```tsx
+import { useState } from "react";
+import { ChevronDown, RefreshCw } from "lucide-react";
+import type { TalkMode } from "../core/session";
+
+interface SettingsPanelProps {
+  mics: MediaDeviceInfo[];
+  micId: string;
+  onSelectMic: (id: string) => void;
+  speakers: MediaDeviceInfo[];
+  speakerId: string;
+  onSelectSpeaker: (id: string) => void;
+  speakerSelectionSupported: boolean;
+  onRefreshDevices: () => Promise<void>;
+  talkMode: TalkMode;
+  onSelectTalkMode: (mode: TalkMode) => void;
+}
+
+export function SettingsPanel({
+  mics,
+  micId,
+  onSelectMic,
+  speakers,
+  speakerId,
+  onSelectSpeaker,
+  speakerSelectionSupported,
+  onRefreshDevices,
+  talkMode,
+  onSelectTalkMode,
+}: SettingsPanelProps) {
+  const [refreshing, setRefreshing] = useState(false);
+  const hasSelectedMic = mics.some((mic) => mic.deviceId === micId);
+  const selectedMicValue = micId && !hasSelectedMic ? "__unavailable__" : micId;
+  const hasSelectedSpeaker = speakers.some((speaker) => speaker.deviceId === speakerId);
+  const selectedSpeakerValue = !speakerSelectionSupported
+    ? ""
+    : speakerId && !hasSelectedSpeaker
+      ? "__unavailable__"
+      : speakerId;
+
+  const handleRefresh = async () => {
+    if (refreshing) return;
+    setRefreshing(true);
+    try {
+      await onRefreshDevices();
+    } finally {
+      setRefreshing(false);
+    }
+  };
+
+  return (
+    <section
+      id="siva-settings-region"
+      aria-label="Voice settings"
+      className="no-drag border-t border-white/[0.08] px-4 pt-2.5 pb-3 flex flex-col gap-2"
+    >
+      <div className="flex flex-col gap-1">
+        <div className="flex items-center justify-between gap-2">
+          <label
+            htmlFor="siva-mic-select"
+            className="text-[11px] font-medium tracking-[0.02em] text-[#8492AF] select-none"
+          >
+            Microphone
+          </label>
+          <button
+            type="button"
+            onClick={() => void handleRefresh()}
+            disabled={refreshing}
+            aria-label="Refresh audio devices"
+            title="Refresh audio devices"
+            className="w-6 h-6 rounded-md inline-flex items-center justify-center text-[#9AA8C5] hover:text-[#F4F6FC] hover:bg-white/[0.08] disabled:opacity-50 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] cursor-pointer disabled:cursor-wait"
+          >
+            <RefreshCw
+              className={`w-3 h-3 ${refreshing ? "animate-siva-spin" : ""}`}
+              aria-hidden="true"
+            />
+          </button>
+        </div>
+
+        <div className="relative">
+          <select
+            id="siva-mic-select"
+            value={selectedMicValue}
+            onChange={(event) => {
+              const value = event.target.value;
+              if (value !== "__unavailable__") onSelectMic(value);
+            }}
+            className="w-full h-8 appearance-none rounded-lg border border-white/[0.11] bg-white/[0.05] hover:bg-white/[0.08] pl-2.5 pr-8 text-[12px] text-[#E8EEFA] [color-scheme:dark] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] cursor-pointer"
+          >
+            <option value="">System default</option>
+            {mics.map((mic, index) => (
+              <option key={mic.deviceId} value={mic.deviceId}>
+                {mic.label || `Microphone ${index + 1}`}
+              </option>
+            ))}
+            {micId && !hasSelectedMic && (
+              <option value="__unavailable__">Saved microphone unavailable</option>
+            )}
+          </select>
+          <ChevronDown
+            className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#8492AF]"
+            aria-hidden="true"
+          />
+        </div>
+      </div>
+
+      <div className="flex flex-col gap-1">
+        <label
+          htmlFor="siva-speaker-select"
+          className="text-[11px] font-medium tracking-[0.02em] text-[#8492AF] select-none"
+        >
+          Speaker
+        </label>
+        <div className="relative">
+          <select
+            id="siva-speaker-select"
+            value={selectedSpeakerValue}
+            disabled={!speakerSelectionSupported}
+            onChange={(event) => {
+              const value = event.target.value;
+              if (value !== "__unavailable__") onSelectSpeaker(value);
+            }}
+            title={
+              speakerSelectionSupported
+                ? undefined
+                : "Output selection is not supported on this device"
+            }
+            className="w-full h-8 appearance-none rounded-lg border border-white/[0.11] bg-white/[0.05] hover:bg-white/[0.08] disabled:hover:bg-white/[0.05] pl-2.5 pr-8 text-[12px] text-[#E8EEFA] [color-scheme:dark] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <option value="">System default</option>
+            {speakerSelectionSupported &&
+              speakers.map((device, index) => (
+                <option key={device.deviceId} value={device.deviceId}>
+                  {device.label || `Speaker ${index + 1}`}
+                </option>
+              ))}
+            {speakerSelectionSupported && speakerId && !hasSelectedSpeaker && (
+              <option value="__unavailable__">Saved speaker unavailable</option>
+            )}
+          </select>
+          <ChevronDown
+            className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#8492AF]"
+            aria-hidden="true"
+          />
+        </div>
+        {!speakerSelectionSupported && (
+          <p className="text-[10.5px] leading-snug text-[#8492AF]/80">
+            Output selection is not supported on this device.
+          </p>
+        )}
+      </div>
+
+      <div className="flex flex-col gap-1">
+        <label
+          htmlFor="siva-talk-mode-select"
+          className="text-[11px] font-medium tracking-[0.02em] text-[#8492AF] select-none"
+        >
+          Talk mode
+        </label>
+        <div className="relative">
+          <select
+            id="siva-talk-mode-select"
+            value={talkMode}
+            onChange={(event) => onSelectTalkMode(event.target.value as TalkMode)}
+            className="w-full h-8 appearance-none rounded-lg border border-white/[0.11] bg-white/[0.05] hover:bg-white/[0.08] pl-2.5 pr-8 text-[12px] text-[#E8EEFA] [color-scheme:dark] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] cursor-pointer"
+          >
+            <option value="ptt">Hold to talk</option>
+            <option value="handsfree">Hands-free</option>
+          </select>
+          <ChevronDown
+            className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#8492AF]"
+            aria-hidden="true"
+          />
+        </div>
+        <p className="text-[10.5px] leading-snug text-[#8492AF]/80">
+          Talk mode changes apply next session.
+        </p>
+      </div>
+    </section>
+  );
+}
+```
+
 ## 9. Milestones
 
 ### M1: Engine
@@ -1425,6 +4317,7 @@ pub fn run() {
 
 ### M2: Desktop app (`npm run tauri dev`)
 - [ ] Small window at the bottom right, plus a tray icon.
+- [ ] The transparent rounded glass card shows the compact header and control row; Transcript opens/closes the drawer and the window resizes to fit while keeping its bottom edge fixed; dragging moves the window.
 - [ ] No key prompt is shown to the user; SIVA's own key from `.env` is used.
 - [ ] **Live** reaches "Listening" (allow the microphone).
 - [ ] "What is on my screen?" gets a correct spoken answer; a reply that needs the screen uses `[SCREEN]` and is answered only after the screenshot.
