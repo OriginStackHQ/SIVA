@@ -30,7 +30,7 @@ npm run tauri dev
 
 The first Rust build takes a few minutes. The engine log is at `engine.log` in the project root.
 
-The window shows live transcripts for both you and SIVA. STT auto-detects the language you speak without forcing English; TTS answers in that language with the same voice (`timbre-v3.0`, default `Avinash`). Use **Mute** to pause the microphone without ending the session. On-demand screenshots are off by default; click **Screen off** to allow them.
+The floating glass card shows the status and controls (Live, Screen, Mute, Transcript, Settings, Quit). Drag anywhere outside the buttons to move it; Ctrl/Cmd+Shift+Space starts/stops Live, and in Hold-to-talk mode hold it to talk. Hold-to-talk is the default talk mode: while live, hold **Hold to talk** (or the shortcut) to send audio and release to finish. Switch to Hands-free in Settings if you want the microphone always listening. The Transcript button opens the live transcript drawer for you and SIVA, with a Clear button that resets the transcript and live AI context without stopping. The Settings gear opens compact microphone, speaker, and talk mode selectors; the chosen devices and mode are remembered for later sessions. STT auto-detects the language you speak without forcing English; TTS answers in that language with the same voice (`timbre-v3.0`, default `Avinash`). Use **Mute** to pause the microphone without ending the session. On-demand screenshots are off by default; click **Screen off** to allow them.
 
 ## Run only the engine
 
