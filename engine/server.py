@@ -34,6 +34,7 @@ from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 from processors import (
+    MuteGate,
     STTErrorFilter,
     ScreenOnDemand,
     SilentFilter,
@@ -140,7 +141,7 @@ PROMPT = env(
 )
 
 context = LLMContext()  # lives as long as the process, so Stop/Live keeps the history
-state = {"screen": env("SCREEN", "off") == "on"}
+state = {"screen": env("SCREEN", "off") == "on", "muted": False}
 
 
 def require_gnani_key() -> str:
@@ -223,6 +224,7 @@ def make_voice_language(tts):
 
 
 async def run_session(connection, talk_mode="handsfree"):
+    state["muted"] = False
     transport = SmallWebRTCTransport(
         webrtc_connection=connection,
         params=TransportParams(audio_in_enabled=True, audio_out_enabled=True),
@@ -254,10 +256,10 @@ async def run_session(connection, talk_mode="handsfree"):
 
     worker = PipelineWorker(
         Pipeline([
-            transport.input(), STTErrorFilter(stt), stt, TranscriptRelay("user", rtvi),
-            make_voice_language(tts), user, llm, ScreenOnDemand(context, state),
-            SilentFilter(rtvi), TranscriptRelay("assistant", rtvi), tts,
-            transport.output(), assistant,
+            transport.input(), MuteGate(state), STTErrorFilter(stt), stt,
+            TranscriptRelay("user", rtvi), make_voice_language(tts), user, llm,
+            ScreenOnDemand(context, state), SilentFilter(rtvi),
+            TranscriptRelay("assistant", rtvi), tts, transport.output(), assistant,
         ]),
         params=PipelineParams(audio_in_sample_rate=16000, audio_out_sample_rate=24000),
         idle_timeout_secs=None,
@@ -276,6 +278,8 @@ async def run_session(connection, talk_mode="handsfree"):
     async def on_message(_rtvi, message):
         if message.type == "screen":
             state["screen"] = bool((message.data or {}).get("on"))
+        elif message.type == "mute":
+            state["muted"] = bool((message.data or {}).get("muted"))
         elif message.type == "clear":
             await rtvi.interrupt_bot()
             await worker.flush_pipeline()

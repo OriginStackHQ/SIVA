@@ -31,10 +31,10 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
     <section
       id="siva-transcript-region"
       aria-label="Conversation transcript"
-      className="flex flex-col min-h-0 flex-1 border-t border-white/[0.08]"
+      className="flex flex-col min-h-0 flex-1 border-t border-line/8"
     >
       <div className="flex items-center justify-between gap-2 pl-4 pr-2.5 pt-2 pb-1.5">
-        <span className="text-[11px] font-medium tracking-[0.02em] text-[#8492AF] select-none">
+        <span className="text-[11px] font-medium tracking-[0.02em] text-ink-2 select-none">
           Conversation
         </span>
         <button
@@ -43,7 +43,7 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
           disabled={!isSessionActive && transcripts.length === 0}
           aria-label="Clear transcript"
           title="Clear transcript without stopping"
-          className="no-drag h-6 px-2 rounded-md inline-flex items-center gap-1 text-[11px] font-medium text-[#9AA8C5] hover:text-[#F4F6FC] hover:bg-white/[0.08] disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-[#9AA8C5] disabled:cursor-not-allowed transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] whitespace-nowrap cursor-pointer"
+          className="no-drag h-6 px-2 rounded-md inline-flex items-center gap-1 bg-btn-neutral hover:bg-btn-hover text-[11px] font-medium text-ink hover:text-ink-strong disabled:opacity-35 disabled:hover:bg-btn-neutral disabled:hover:text-ink disabled:cursor-not-allowed transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 whitespace-nowrap cursor-pointer"
         >
           <Trash2 className="w-3 h-3" aria-hidden="true" />
           <span>Clear</span>
@@ -59,18 +59,18 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
       >
         {transcripts.length === 0 ? (
           <div className="h-full min-h-[128px] flex flex-col items-center justify-center text-center px-3">
-            <AudioWaveform className="w-4 h-4 text-[#7CACF8]/55 mb-2" aria-hidden="true" />
-            <p className="text-[13px] font-medium text-[#C5D0E6]">
+            <AudioWaveform className="w-4 h-4 text-accent-2/55 mb-2" aria-hidden="true" />
+            <p className="text-[13px] font-medium text-ink-2">
               {isSessionActive ? "Listening for speech…" : "No transcript yet"}
             </p>
-            <p className="mt-0.5 text-[12px] text-[#8492AF]">
+            <p className="mt-0.5 text-[12px] text-ink-3">
               {isSessionActive
                 ? "Speech appears here in real time."
                 : "Press Live or Ctrl+Shift+Space."}
             </p>
           </div>
         ) : (
-          <div className="flex flex-col divide-y divide-white/[0.07]">
+          <div className="flex flex-col divide-y divide-line/7">
             {transcripts.map((entry) => {
               const isUser = entry.role === "user";
 
@@ -85,7 +85,7 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
                   <div className="flex items-center flex-wrap gap-x-1.5 text-[11px] mb-1">
                     <span
                       className={`font-semibold tracking-[0.01em] ${
-                        isUser ? "text-[#E8EEFA]" : "gemini-text-gradient"
+                        isUser ? "text-ink-strong" : "gemini-text-gradient"
                       }`}
                     >
                       {isUser ? "You" : "SIVA"}
@@ -93,10 +93,10 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
 
                     {isUser && entry.language && (
                       <>
-                        <span className="text-[#56637E]" aria-hidden="true">
+                        <span className="text-ink-4" aria-hidden="true">
                           ·
                         </span>
-                        <span className="font-mono text-[10.5px] text-[#9AA8C5]">
+                        <span className="font-mono text-[10.5px] text-ink-2">
                           {entry.language}
                         </span>
                       </>
@@ -104,10 +104,10 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
 
                     {!entry.isFinal && (
                       <>
-                        <span className="text-[#56637E]" aria-hidden="true">
+                        <span className="text-ink-4" aria-hidden="true">
                           ·
                         </span>
-                        <span className="text-[#8AB4F8]">
+                        <span className="text-accent-2">
                           {isUser ? "Interim" : "Streaming"}
                         </span>
                       </>
@@ -115,23 +115,23 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
 
                     {entry.interrupted && (
                       <>
-                        <span className="text-[#56637E]" aria-hidden="true">
+                        <span className="text-ink-4" aria-hidden="true">
                           ·
                         </span>
-                        <span className="text-[#F5B041]">Interrupted</span>
+                        <span className="text-signal">Interrupted</span>
                       </>
                     )}
                   </div>
 
                   <p
                     className={`text-[13.5px] leading-[1.54] whitespace-pre-wrap break-words ${
-                      entry.isFinal ? "text-[#F4F6FC]" : "text-[#CDD6EA]"
+                      entry.isFinal ? "text-ink" : "text-ink-2"
                     }`}
                   >
                     {entry.text}
                     {!entry.isFinal && (
                       <span
-                        className="inline-block w-[2px] h-[0.95em] ml-1 align-[-0.1em] rounded-full bg-gradient-to-b from-[#7CACF8] to-[#9B72CB] animate-siva-breathe"
+                        className="inline-block w-[2px] h-[0.95em] ml-1 align-[-0.1em] rounded-full bg-gradient-to-b from-accent-2 to-accent-3 animate-siva-breathe"
                         aria-hidden="true"
                       />
                     )}

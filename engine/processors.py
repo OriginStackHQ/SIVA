@@ -4,6 +4,7 @@ import io
 from loguru import logger
 from pipecat.frames.frames import (
     ErrorFrame,
+    InputAudioRawFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
@@ -152,6 +153,20 @@ class ScreenOnDemand(FrameProcessor):
             self._held.append(frame)
 
 
+class MuteGate(FrameProcessor):
+    """Drops microphone audio while the client is muted."""
+
+    def __init__(self, state: dict):
+        super().__init__()
+        self._state = state
+
+    async def process_frame(self, frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, InputAudioRawFrame) and self._state.get("muted"):
+            return
+        await self.push_frame(frame, direction)
+
+
 def _is_recoverable_stt_error(error: str) -> bool:
     text = (error or "").strip()
     return text.startswith("Gnani STT: ") or "no speech segment" in text.lower()
@@ -217,6 +232,7 @@ class SilentFilter(FrameProcessor):
                 await self.push_frame(LLMTextFrame(self._held), direction)
             self._reset()
             if dropped:
+                logger.info("[SIVA] assistant reply suppressed ([SILENT])")
                 await self._notify_idle()
         await self.push_frame(frame, direction)
 
@@ -239,6 +255,8 @@ class TranscriptRelay(FrameProcessor):
         data = {"type": "transcript", "role": self._role, "text": text, "final": final}
         if language:
             data["language"] = language
+        if self._role == "assistant" and final:
+            logger.info(f"[SIVA] assistant final: {text}")
         await self._rtvi.send_server_message(data)
 
     async def process_frame(self, frame, direction: FrameDirection):
@@ -251,6 +269,7 @@ class TranscriptRelay(FrameProcessor):
             elif isinstance(frame, LLMFullResponseStartFrame):
                 self._text = ""
                 self._active = True
+                logger.info("[SIVA] assistant response started")
                 await self._send("", False)
             elif isinstance(frame, LLMTextFrame) and self._active:
                 self._text += frame.text

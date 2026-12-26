@@ -1,5 +1,6 @@
-import { AlertCircle, AudioLines, Ear, Loader2, MicOff, Square } from "lucide-react";
+import { AlertCircle, AudioLines, Ear, Loader2, Square } from "lucide-react";
 import type { SessionStatus } from "../core/session";
+import { MicOffFilled } from "./FilledIcons";
 
 interface StatusIndicatorProps {
   status: SessionStatus;
@@ -9,14 +10,14 @@ interface StatusIndicatorProps {
 }
 
 const STATUS_META: Record<SessionStatus, { colorClass: string; textClass: string }> = {
-  Stopped: { colorClass: "text-[#8492AF]", textClass: "text-[#A8B4CC]" },
-  Starting: { colorClass: "text-[#B28CE6]", textClass: "text-[#DFD0FA]" },
-  Ready: { colorClass: "text-[#8AB4F8]", textClass: "text-[#DCE6F7]" },
-  Listening: { colorClass: "text-[#7CACF8]", textClass: "text-[#ECF1FB]" },
-  "Hearing you": { colorClass: "text-[#8AB4F8]", textClass: "text-[#E8F0FE]" },
-  Thinking: { colorClass: "text-[#C49CF7]", textClass: "text-[#EFE6FC]" },
-  Speaking: { colorClass: "text-[#E49AA2]", textClass: "text-[#FDECEF]" },
-  Error: { colorClass: "text-[#F26D7D]", textClass: "text-[#FFC2C9]" },
+  Stopped: { colorClass: "text-ink-3", textClass: "text-ink" },
+  Starting: { colorClass: "text-accent-2", textClass: "text-ink" },
+  Ready: { colorClass: "text-accent-1", textClass: "text-ink" },
+  Listening: { colorClass: "text-accent-1", textClass: "text-ink" },
+  "Hearing you": { colorClass: "text-accent-1", textClass: "text-ink" },
+  Thinking: { colorClass: "text-accent-3", textClass: "text-ink" },
+  Speaking: { colorClass: "text-accent-2", textClass: "text-ink" },
+  Error: { colorClass: "text-danger", textClass: "text-danger-text" },
 };
 
 function IndicatorGlyph({ status, muted }: { status: SessionStatus; muted: boolean }) {
@@ -27,7 +28,7 @@ function IndicatorGlyph({ status, muted }: { status: SessionStatus; muted: boole
     return <Loader2 className="w-3.5 h-3.5 shrink-0 animate-siva-spin" aria-hidden="true" />;
   }
   if (muted && status !== "Stopped") {
-    return <MicOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />;
+    return <MicOffFilled className="w-3.5 h-3.5 shrink-0" />;
   }
   if (status === "Thinking") {
     return (
@@ -67,7 +68,7 @@ export function StatusIndicator({
 }: StatusIndicatorProps) {
   const meta = STATUS_META[status];
   const effectiveColor =
-    muted && status !== "Stopped" && status !== "Error" ? "text-[#F5B041]" : meta.colorClass;
+    muted && status !== "Stopped" && status !== "Error" ? "text-signal" : meta.colorClass;
 
   return (
     <div
@@ -82,7 +83,7 @@ export function StatusIndicator({
     >
       <div
         className={`flex items-center gap-1.5 ${
-          inline ? "truncate" : "justify-center text-[14px] font-medium"
+          inline ? "whitespace-nowrap" : "justify-center text-[14px] font-medium"
         }`}
       >
         <span className={`flex items-center justify-center shrink-0 ${effectiveColor}`}>
@@ -91,16 +92,16 @@ export function StatusIndicator({
         <span className={meta.textClass}>{status}</span>
         {muted && (
           <>
-            <span className="text-[#56637E]" aria-hidden="true">
+            <span className="text-ink-4" aria-hidden="true">
               ·
             </span>
-            <span className="text-[#F5B041]">Muted</span>
+            <span className="text-ink">Muted</span>
           </>
         )}
       </div>
 
       {!inline && status === "Error" && errorMessage && (
-        <p className="text-[12px] leading-snug text-[#FFC2C9] max-w-[290px]">{errorMessage}</p>
+        <p className="text-[12px] leading-snug text-danger-text max-w-[290px]">{errorMessage}</p>
       )}
     </div>
   );

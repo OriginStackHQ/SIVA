@@ -350,6 +350,7 @@ export function useVoice() {
 
   async function goLive() {
     const mode = talkModeRef.current;
+    console.info("[SIVA] going live", mode);
     sessionMode.current = mode;
     holding.current = false;
     dispatch({ type: "START_REQUESTED", mode });
@@ -361,8 +362,10 @@ export function useVoice() {
       callbacks: {
         onBotReady: () => {
           if (client.current !== current) return;
+          console.info("[SIVA] bot ready");
           ready.current = true;
           current.sendClientMessage("screen", { on: screen.current });
+          current.sendClientMessage("mute", { muted: muted.current });
           const localTrack = current.tracks().local.audio;
           if (localTrack && (mode !== "ptt" || holding.current)) startMicMeter(localTrack);
           if (mode === "ptt") {
@@ -383,6 +386,7 @@ export function useVoice() {
         onTrackStarted: (track, participant) => {
           if (client.current !== current) return;
           if (track.kind !== "audio") return;
+          console.info("[SIVA] audio track started", participant?.local ? "local" : "remote");
           if (participant?.local) {
             startMicMeter(track);
             return;
@@ -396,6 +400,7 @@ export function useVoice() {
         onTrackStopped: (track, participant) => {
           if (client.current !== current) return;
           if (track.kind !== "audio") return;
+          console.info("[SIVA] audio track stopped", participant?.local ? "local" : "remote");
           if (participant?.local) {
             if (micMeter.current?.track === track) {
               stopMicMeter();
@@ -414,23 +419,28 @@ export function useVoice() {
         },
         onBotStartedSpeaking: () => {
           if (client.current !== current) return;
+          console.info("[SIVA] bot started speaking");
           dispatch({ type: "SET_STATUS", status: "Speaking" });
         },
         onBotStoppedSpeaking: () => {
           if (client.current !== current) return;
+          console.info("[SIVA] bot stopped speaking");
           dispatch({ type: "SET_STATUS", status: "Listening" });
         },
         onUserStartedSpeaking: () => {
           if (client.current !== current) return;
+          console.info("[SIVA] user started speaking");
           dispatch({ type: "ASSISTANT_INTERRUPT" });
           dispatch({ type: "SET_STATUS", status: "Hearing you" });
         },
         onUserStoppedSpeaking: () => {
           if (client.current !== current) return;
+          console.info("[SIVA] user stopped speaking");
           dispatch({ type: "SET_STATUS", status: "Thinking" });
         },
         onBotInterrupted: () => {
           if (client.current !== current) return;
+          console.info("[SIVA] bot interrupted");
           dispatch({ type: "ASSISTANT_INTERRUPT" });
         },
         onClientUserAudioLevel: (level) => {
@@ -445,11 +455,13 @@ export function useVoice() {
         },
         onError: (message) => {
           if (client.current !== current) return;
+          console.error("[SIVA] error", message);
           void fail(formatError(message));
         },
         onServerMessage: (data) => {
           if (client.current !== current) return;
           if (data?.type === "turn") {
+            console.info("[SIVA] turn", data.state);
             if (data.state === "idle") {
               dispatch({ type: "SET_STATUS", status: "Listening" });
             }
@@ -459,6 +471,11 @@ export function useVoice() {
           const text = typeof data.text === "string" ? data.text : "";
           const final = Boolean(data.final);
           const language = typeof data.language === "string" ? data.language : undefined;
+          console.info(
+            `[SIVA] ${data.role} ${final ? "final" : "delta"}:`,
+            text,
+            language ? `(${language})` : ""
+          );
 
           if (data.role === "user") {
             if (final) {
@@ -482,7 +499,10 @@ export function useVoice() {
           }
         },
         onDisconnected: () => {
-          if (client.current === current) void stop();
+          if (client.current === current) {
+            console.info("[SIVA] disconnected");
+            void stop();
+          }
         },
       },
     });
@@ -566,10 +586,14 @@ export function useVoice() {
 
   function toggleMute() {
     const next = !muted.current;
+    console.info("[SIVA] mute", next);
     muted.current = next;
     dispatch({ type: "SET_MUTED", muted: next });
     if (next) {
       setLevels((prev) => ({ ...prev, user: 0 }));
+    }
+    if (client.current && ready.current) {
+      client.current.sendClientMessage("mute", { muted: next });
     }
     syncMicGate();
   }

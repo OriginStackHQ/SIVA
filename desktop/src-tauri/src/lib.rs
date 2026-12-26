@@ -9,7 +9,7 @@ use std::{
 };
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, State,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -42,6 +42,22 @@ fn quit(app: AppHandle) {
 }
 
 #[tauri::command]
+fn minimize_to_tray(app: AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    window.hide().map_err(|e| e.to_string())
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
 fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
     let window = app
         .get_webview_window("main")
@@ -52,18 +68,10 @@ fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
     if size.height == new_height {
         return Ok(());
     }
-    let position = window.outer_position().map_err(|e| e.to_string())?;
-    let new_y = position.y + size.height as i32 - new_height as i32;
     window
         .set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
             size.width,
             new_height,
-        )))
-        .map_err(|e| e.to_string())?;
-    window
-        .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
-            position.x,
-            new_y,
         )))
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -100,7 +108,12 @@ pub fn run() {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![engine_info, quit, set_window_height])
+        .invoke_handler(tauri::generate_handler![
+            engine_info,
+            quit,
+            minimize_to_tray,
+            set_window_height
+        ])
         .setup(move |app| {
             let port = TcpListener::bind("127.0.0.1:0")
                 .and_then(|listener| listener.local_addr())
@@ -126,18 +139,30 @@ pub fn run() {
                     }
                 })?;
 
+            let show = MenuItem::with_id(app, "show", "Show SIVA", true, None::<&str>)?;
             let toggle = MenuItem::with_id(app, "toggle", "Live / Stop", true, None::<&str>)?;
             let exit = MenuItem::with_id(app, "exit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle, &exit])?;
+            let menu = Menu::with_items(app, &[&show, &toggle, &exit])?;
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().expect("icon").clone())
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => show_main_window(app),
                     "toggle" => {
                         let _ = app.emit("toggle-live", ());
                     }
                     "exit" => app.exit(0),
                     _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
                 })
                 .build(app)?;
 

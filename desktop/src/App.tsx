@@ -1,17 +1,22 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ChevronDown,
+  Captions,
   Loader2,
-  Mic,
-  MicOff,
-  Monitor,
-  MonitorOff,
-  Power,
+  Minus,
   Radio,
   Settings,
   Square,
+  X,
 } from "lucide-react";
 import { getSessionButtonState, isSessionRunningOrStarting } from "./core/session";
+import {
+  applyTheme,
+  readSavedTheme,
+  saveTheme,
+  watchSystemTheme,
+  type ThemeId,
+} from "./core/theme";
+import { MicFilled, MicOffFilled, MonitorFilled, MonitorOffFilled } from "./components/FilledIcons";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { StatusIndicator } from "./components/StatusIndicator";
 import { TranscriptPanel } from "./components/TranscriptPanel";
@@ -21,6 +26,7 @@ import {
   isTauriEnvironment,
   isToggleLiveShortcut,
   listenHostEvents,
+  minimizeToTray,
   requestAppQuit,
   resizeWindowHeight,
   startWindowDrag,
@@ -53,6 +59,17 @@ export default function App() {
   const [isQuit, setIsQuit] = useState(false);
   const [isTranscriptOpen, setIsTranscriptOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [theme, setTheme] = useState<ThemeId>(readSavedTheme);
+
+  useEffect(() => {
+    const sync = () => {
+      applyTheme(theme);
+      saveTheme(theme);
+    };
+    sync();
+    if (theme !== "system") return;
+    return watchSystemTheme(sync);
+  }, [theme]);
 
   const mainRef = useRef<HTMLElement | null>(null);
   const isTauri = isTauriEnvironment();
@@ -276,21 +293,21 @@ export default function App() {
 
   if (isQuit) {
     return (
-      <main className="relative min-h-screen w-full bg-[#060811] flex items-center justify-center p-4 overflow-hidden">
+      <main className="relative min-h-screen w-full bg-canvas flex items-center justify-center p-4 overflow-hidden">
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute -top-20 left-1/2 -translate-x-1/2 w-[520px] h-[360px] rounded-full bg-[radial-gradient(circle,rgba(255,255,255,0.07)_0%,rgba(255,255,255,0.03)_45%,transparent_72%)] blur-2xl"
+          className="siva-aurora-b pointer-events-none absolute -top-20 left-1/2 -translate-x-1/2 w-[520px] h-[360px] rounded-full blur-2xl"
         />
-        <div className="relative w-[300px] rounded-2xl border border-white/[0.14] gemini-glass px-6 py-6 text-center flex flex-col items-center">
+        <div className="relative w-[300px] rounded-2xl border border-line/14 gemini-glass px-6 py-6 text-center flex flex-col items-center">
           <SivaIcon size="lg" className="mb-3" />
           <p className="font-display text-[13px] font-bold tracking-[0.14em] gemini-text-gradient">
             SIVA
           </p>
-          <p className="mt-1.5 text-[12.5px] text-[#9AA8C5]">Closed</p>
+          <p className="mt-1.5 text-[12.5px] text-ink-soft">Closed</p>
           <button
             type="button"
             onClick={() => setIsQuit(false)}
-            className="mt-4 inline-flex items-center justify-center px-4 py-1.5 min-h-[34px] rounded-lg bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.12] text-[12.5px] font-medium text-[#F4F6FC] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] whitespace-nowrap cursor-pointer"
+            className="mt-4 inline-flex items-center justify-center px-4 py-1.5 min-h-[34px] rounded-lg bg-btn-neutral hover:bg-btn-hover text-[12.5px] font-medium text-ink transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 whitespace-nowrap cursor-pointer"
           >
             Reopen
           </button>
@@ -304,13 +321,13 @@ export default function App() {
       className={`relative w-full flex justify-center overflow-hidden ${
         isTauri
           ? "items-start bg-transparent"
-          : "min-h-screen items-center bg-[#060811] p-4"
+          : "min-h-screen items-center bg-canvas p-4"
       }`}
     >
       {!isTauri && (
         <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
-          <div className="animate-gemini-aurora absolute top-[24%] left-[28%] w-[440px] h-[440px] rounded-full bg-[radial-gradient(circle,rgba(255,255,255,0.08)_0%,transparent_70%)] blur-3xl" />
-          <div className="animate-gemini-aurora absolute bottom-[22%] right-[26%] w-[460px] h-[420px] rounded-full bg-[radial-gradient(circle,rgba(255,255,255,0.06)_0%,rgba(255,255,255,0.025)_45%,transparent_72%)] blur-3xl [animation-delay:-4s]" />
+          <div className="siva-aurora-a animate-gemini-aurora absolute top-[24%] left-[28%] w-[440px] h-[440px] rounded-full blur-3xl" />
+          <div className="siva-aurora-b animate-gemini-aurora absolute bottom-[22%] right-[26%] w-[460px] h-[420px] rounded-full blur-3xl [animation-delay:-4s]" />
         </div>
       )}
 
@@ -320,7 +337,7 @@ export default function App() {
         data-app-state={state.status}
         data-transcript-open={isTranscriptOpen ? "true" : "false"}
         aria-label="SIVA voice companion"
-        className={`relative z-10 flex flex-col overflow-hidden gemini-glass border border-white/[0.14] ${
+        className={`relative z-10 flex flex-col overflow-hidden gemini-glass border border-line/14 ${
           isTauri
             ? "w-screen rounded-2xl"
             : "w-full max-w-[388px] rounded-[22px]"
@@ -330,10 +347,10 @@ export default function App() {
           aria-hidden="true"
           className={`h-[1.5px] w-full shrink-0 transition-opacity duration-300 ${
             sessionActive
-              ? "opacity-100 bg-gradient-to-r from-[#4285F4]/80 via-[#9B72CB]/90 to-[#D96570]/75"
+              ? "opacity-100 bg-gradient-to-r from-accent-1/80 via-accent-3/90 to-accent-2/75"
               : state.status === "Error"
-                ? "opacity-100 bg-gradient-to-r from-[#F26D7D]/70 via-[#F26D7D]/95 to-[#F26D7D]/70"
-                : "opacity-40 bg-gradient-to-r from-transparent via-white/30 to-transparent"
+                ? "opacity-100 bg-gradient-to-r from-danger/70 via-danger/95 to-danger/70"
+                : "opacity-40 bg-gradient-to-r from-transparent via-ink/30 to-transparent"
           }`}
         />
 
@@ -344,7 +361,7 @@ export default function App() {
               <h1 className="font-display text-[13px] font-bold tracking-[0.14em] gemini-text-gradient whitespace-nowrap shrink-0 select-none">
                 SIVA
               </h1>
-              <span className="text-white/20 select-none" aria-hidden="true">
+              <span className="text-ink-4/50 select-none" aria-hidden="true">
                 ·
               </span>
               <StatusIndicator
@@ -358,45 +375,12 @@ export default function App() {
             <div className="flex items-center gap-1 shrink-0 no-drag">
               <button
                 type="button"
-                onClick={handleToggleTranscript}
-                aria-expanded={isTranscriptOpen}
-                aria-controls="siva-transcript-region"
-                aria-label={isTranscriptOpen ? "Hide transcript" : "Show transcript"}
-                title={isTranscriptOpen ? "Hide transcript" : "Show transcript"}
-                className={`h-7 px-2 rounded-lg inline-flex items-center gap-1 text-[11.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] whitespace-nowrap cursor-pointer ${
-                  isTranscriptOpen
-                    ? "bg-white/[0.11] text-[#E8F0FE]"
-                    : "text-[#9AA8C5] hover:text-[#F4F6FC] hover:bg-white/[0.08]"
-                }`}
+                onClick={() => void minimizeToTray()}
+                aria-label="Minimize to tray"
+                title="Minimize to tray"
+                className="w-7 h-7 rounded-lg inline-flex items-center justify-center bg-btn-neutral hover:bg-btn-hover text-ink hover:text-ink-strong transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 shrink-0 cursor-pointer"
               >
-                <span>Transcript</span>
-                {!isTranscriptOpen && state.transcripts.length > 0 && (
-                  <span className="font-mono text-[10.5px] text-[#8AB4F8] tabular-nums">
-                    {state.transcripts.length}
-                  </span>
-                )}
-                <ChevronDown
-                  className={`w-3.5 h-3.5 transition-transform duration-200 ${
-                    isTranscriptOpen ? "rotate-180" : "rotate-0"
-                  }`}
-                  aria-hidden="true"
-                />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleToggleSettings}
-                aria-expanded={isSettingsOpen}
-                aria-controls="siva-settings-region"
-                aria-label={isSettingsOpen ? "Hide settings" : "Show settings"}
-                title="Settings"
-                className={`w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] shrink-0 cursor-pointer ${
-                  isSettingsOpen
-                    ? "bg-white/[0.11] text-[#E8F0FE]"
-                    : "text-[#9AA8C5] hover:text-[#F4F6FC] hover:bg-white/[0.08]"
-                }`}
-              >
-                <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+                <Minus className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
 
               <button
@@ -404,15 +388,15 @@ export default function App() {
                 onClick={handleQuit}
                 aria-label="Quit SIVA"
                 title="Quit"
-                className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-[#8492AF] hover:text-[#FFC2C9] hover:bg-[#F26D7D]/15 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F26D7D] shrink-0 cursor-pointer"
+                className="w-7 h-7 rounded-lg inline-flex items-center justify-center bg-btn-neutral hover:bg-danger text-ink hover:text-white transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger shrink-0 cursor-pointer"
               >
-                <Power className="w-3.5 h-3.5" aria-hidden="true" />
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             </div>
           </div>
 
           {state.status === "Error" && state.errorMessage && (
-            <p className="px-4 pb-2 text-[12px] leading-snug text-[#FFC2C9] break-words">
+            <p className="px-4 pb-2 text-[12px] leading-snug text-danger-text break-words">
               {state.errorMessage}
             </p>
           )}
@@ -420,7 +404,12 @@ export default function App() {
 
         <div className="flex flex-col gap-2 px-3.5 pb-3 pt-1 shrink-0 no-drag">
           <div className="flex items-center gap-2">
-            <VoiceOrb status={state.status} muted={state.muted} audioLevel={audioLevel} compact />
+            <VoiceOrb
+              status={state.status}
+              muted={state.muted}
+              audioLevel={audioLevel}
+              compact
+            />
 
             {pttLive ? (
               <>
@@ -438,11 +427,11 @@ export default function App() {
                   title={state.muted ? "Unmute to talk" : `Hold to talk (hold ${shortcutLabel})`}
                   className={`flex-1 min-h-[40px] px-4 rounded-xl inline-flex items-center justify-center gap-2 text-[13.5px] font-semibold tracking-[0.01em] transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 select-none touch-none ${
                     pttHeld
-                      ? "bg-[#4285F4]/28 text-[#E8F0FE] border border-[#7CACF8]/60 focus-visible:outline-[#7CACF8]"
-                      : "gemini-cta text-white active:scale-[0.985] focus-visible:outline-[#7CACF8]"
+                      ? "bg-accent-2 text-white focus-visible:outline-accent-2"
+                      : "bg-accent-3 hover:bg-accent-3/90 active:bg-accent-2 text-white active:scale-[0.985] focus-visible:outline-accent-3"
                   }`}
                 >
-                  <Mic className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <MicFilled className="w-3.5 h-3.5 shrink-0" />
                   <span>{pttHeld ? "Talking…" : "Hold to talk"}</span>
                 </button>
                 <button
@@ -450,7 +439,7 @@ export default function App() {
                   onClick={handleToggleLive}
                   aria-label="Stop voice session"
                   title="Stop"
-                  className="w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center bg-[#D96570]/16 hover:bg-[#D96570]/24 text-[#FFC2C9] border border-[#D96570]/42 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F26D7D] shrink-0 cursor-pointer"
+                  className="w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center bg-danger hover:bg-danger/90 text-white transition-all duration-150 active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger shrink-0 cursor-pointer"
                 >
                   <Square className="w-3 h-3 fill-current" aria-hidden="true" />
                 </button>
@@ -476,10 +465,10 @@ export default function App() {
                 }
                 className={`flex-1 min-h-[40px] px-4 rounded-xl inline-flex items-center justify-center gap-2 text-[13.5px] font-semibold tracking-[0.01em] transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed ${
                   buttonState.label === "Starting"
-                    ? "bg-white/[0.08] text-[#DFD0FA] border border-[#9B72CB]/35 opacity-90"
+                    ? "bg-accent-2 text-white"
                     : buttonState.label === "Stop"
-                      ? "bg-[#D96570]/16 hover:bg-[#D96570]/24 text-[#FFC2C9] border border-[#D96570]/42 focus-visible:outline-[#F26D7D]"
-                      : "gemini-cta text-white active:scale-[0.985] focus-visible:outline-[#7CACF8]"
+                      ? "bg-danger hover:bg-danger/90 text-white focus-visible:outline-danger"
+                      : "gemini-cta text-cta-ink active:scale-[0.985] focus-visible:outline-accent-2"
                 }`}
               >
                 {buttonState.label === "Starting" ? (
@@ -499,16 +488,16 @@ export default function App() {
               aria-pressed={state.screenEnabled}
               aria-label={state.screenEnabled ? "Turn screen off" : "Turn screen on"}
               title={state.screenEnabled ? "Screen on" : "Screen off"}
-              className={`w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] shrink-0 cursor-pointer ${
+              className={`w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 shrink-0 cursor-pointer ${
                 state.screenEnabled
-                  ? "bg-[#4285F4]/20 hover:bg-[#4285F4]/28 text-[#8AB4F8] border-[#7CACF8]/45"
-                  : "bg-white/[0.05] hover:bg-white/[0.1] text-[#9AA8C5] border-white/[0.11]"
+                  ? "bg-accent-1 hover:bg-accent-1/90 text-white"
+                  : "bg-btn-neutral hover:bg-btn-hover text-ink"
               }`}
             >
               {state.screenEnabled ? (
-                <Monitor className="w-4 h-4" aria-hidden="true" />
+                <MonitorFilled className="w-4 h-4" />
               ) : (
-                <MonitorOff className="w-4 h-4" aria-hidden="true" />
+                <MonitorOffFilled className="w-4 h-4" />
               )}
             </button>
 
@@ -518,35 +507,60 @@ export default function App() {
               aria-pressed={state.muted}
               aria-label={state.muted ? "Unmute microphone" : "Mute microphone"}
               title={state.muted ? "Muted — click to unmute" : "Mute"}
-              className={`w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F5B041] shrink-0 cursor-pointer ${
+              className={`w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal shrink-0 cursor-pointer ${
                 state.muted
-                  ? "bg-[#F5B041]/18 hover:bg-[#F5B041]/26 text-[#F5B041] border-[#F5B041]/42"
-                  : "bg-white/[0.05] hover:bg-white/[0.1] text-[#9AA8C5] border-white/[0.11]"
+                  ? "bg-signal hover:bg-signal/90 text-white"
+                  : "bg-btn-neutral hover:bg-btn-hover text-ink"
               }`}
             >
               {state.muted ? (
-                <MicOff className="w-4 h-4" aria-hidden="true" />
+                <MicOffFilled className="w-4 h-4" />
               ) : (
-                <Mic className="w-4 h-4" aria-hidden="true" />
+                <MicFilled className="w-4 h-4" />
               )}
             </button>
           </div>
 
-          <p className="text-center text-[11px] text-[#8492AF]/85 select-none leading-none">
-            {pttLive ? (
-              <>
-                <span>Hold</span>{" "}
-                <span className="font-mono text-[10.5px] text-[#A8B4CC]">{shortcutLabel}</span>{" "}
-                <span>to talk</span>
-              </>
-            ) : (
-              <span className="font-mono text-[10.5px] text-[#A8B4CC]">{shortcutLabel}</span>
-            )}
-            <span className="mx-1.5 text-white/25" aria-hidden="true">
-              ·
-            </span>
-            <span>Drag anywhere</span>
-          </p>
+          <div className="flex items-center justify-start gap-2">
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={handleToggleTranscript}
+                aria-expanded={isTranscriptOpen}
+                aria-controls="siva-transcript-region"
+                aria-label={isTranscriptOpen ? "Hide transcript" : "Show transcript"}
+                title={isTranscriptOpen ? "Hide transcript" : "Show transcript"}
+                className={`relative w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 shrink-0 cursor-pointer ${
+                  isTranscriptOpen
+                    ? "bg-accent-1 text-white"
+                    : "bg-btn-neutral hover:bg-btn-hover text-ink hover:text-ink-strong"
+                }`}
+              >
+                <Captions className="w-3.5 h-3.5" aria-hidden="true" />
+                {!isTranscriptOpen && state.transcripts.length > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-accent-1 text-white text-[9px] font-semibold leading-none inline-flex items-center justify-center tabular-nums">
+                    {state.transcripts.length}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleSettings}
+                aria-expanded={isSettingsOpen}
+                aria-controls="siva-settings-region"
+                aria-label={isSettingsOpen ? "Hide settings" : "Show settings"}
+                title="Settings"
+                className={`w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 shrink-0 cursor-pointer ${
+                  isSettingsOpen
+                    ? "bg-accent-1 text-white"
+                    : "bg-btn-neutral hover:bg-btn-hover text-ink hover:text-ink-strong"
+                }`}
+              >
+                <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
         </div>
 
         <div
@@ -568,6 +582,9 @@ export default function App() {
               onRefreshDevices={() => refreshDevices(true)}
               talkMode={talkMode}
               onSelectTalkMode={selectTalkMode}
+              theme={theme}
+              onSelectTheme={setTheme}
+              shortcutLabel={shortcutLabel}
             />
           </div>
         </div>

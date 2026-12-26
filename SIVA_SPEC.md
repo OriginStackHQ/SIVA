@@ -81,7 +81,7 @@ RTVI support comes from `PipelineWorker` (`RTVIProcessor` prepended, default obs
 
 The app uses SIVA's own Gnani key from `.env`; end users never see or enter it. If the key is missing or rejected, Live shows an error in the status line.
 
-The window is a transparent frameless always-on-top glass card (388 px wide, height fits its content) with a compact header (SIVA icon, title, inline status, Transcript button with entry count, Settings, Quit) and a capsule control row: animated canvas voice orb, Live/Starting/Stop button, Screen on/off, and Mute/Unmute. The `Transcript` button opens a collapsible drawer with the scrollable live transcript; the window grows upward and shrinks back while keeping its bottom edge fixed. Drag any non-button area of the card to move it. The transcript keeps the conversation: each final user transcript (with the detected language) and each assistant reply is appended; the assistant reply streams in place; interim user frames, if a provider sends them, update the same line. Transcripts clear on Stop/start and a `[SILENT]` reply clears any empty assistant entry and returns to Listening. **Mute** calls `enableMic(false)` and shows "Muted"; the session stays connected. The transcript **Clear** button empties the transcript and resets the live AI conversation context without ending the session. A gear **Settings** button opens a compact drawer with a Microphone select (System default plus available inputs, persisted across sessions) and a refresh button; choosing an input calls `updateMic` while live and is applied on the next Live start. **Screen on/off** sends the `screen` client message; screenshots start off, and while off the AI is told it cannot see the screen. Fonts (DM Sans, Plus Jakarta Sans, JetBrains Mono) are bundled locally.
+The window is a transparent frameless always-on-top glass card (388 px wide, height fits its content) with a compact header (SIVA icon, title, inline status, Transcript button with entry count, Settings, Quit) and a capsule control row: animated canvas voice orb, Live/Starting/Stop button, Screen on/off, and Mute/Unmute. The `Transcript` button opens a collapsible drawer with the scrollable live transcript; the window grows downward and shrinks back while keeping its top edge fixed. Drag any non-button area of the card to move it. The transcript keeps the conversation: each final user transcript (with the detected language) and each assistant reply is appended; the assistant reply streams in place; interim user frames, if a provider sends them, update the same line. Transcripts clear on Stop/start and a `[SILENT]` reply clears any empty assistant entry and returns to Listening. **Mute** calls `enableMic(false)` and shows "Muted"; the session stays connected. The transcript **Clear** button empties the transcript and resets the live AI conversation context without ending the session. A gear **Settings** button opens a compact drawer with a Microphone select (System default plus available inputs, persisted across sessions) and a refresh button; choosing an input calls `updateMic` while live and is applied on the next Live start. **Screen on/off** sends the `screen` client message; screenshots start off, and while off the AI is told it cannot see the screen. Fonts (DM Sans, Plus Jakarta Sans, JetBrains Mono) are bundled locally.
 
 Interruption: speech detected -> playback stops -> pending AI and voice output is cancelled -> new speech is transcribed. An interrupted partial assistant caption stays in the list as final; the next assistant reply appends a new line.
 
@@ -95,7 +95,7 @@ The Rust shell makes a random token on each start and passes it to the engine as
 |---|---|
 | Tauri command `engine_info` -> `{url, token}` | Frontend learns how to reach the engine |
 | Tauri command `quit` | Close the app |
-| Tauri command `set_window_height` | Resize the frameless window to the measured card height while keeping its bottom edge fixed |
+| Tauri command `set_window_height` | Resize the frameless window to the measured card height while keeping its top edge fixed |
 | Tauri event `toggle-live` | Sent by the tray and Ctrl/Cmd+Shift+Space |
 | `GET /health` | Engine is up |
 | `POST` / `PATCH /api/offer` | WebRTC setup; returns 400 when the speech service is not configured |
@@ -253,6 +253,7 @@ import io
 from loguru import logger
 from pipecat.frames.frames import (
     ErrorFrame,
+    InputAudioRawFrame,
     InterimTranscriptionFrame,
     InterruptionFrame,
     LLMContextFrame,
@@ -401,6 +402,20 @@ class ScreenOnDemand(FrameProcessor):
             self._held.append(frame)
 
 
+class MuteGate(FrameProcessor):
+    """Drops microphone audio while the client is muted."""
+
+    def __init__(self, state: dict):
+        super().__init__()
+        self._state = state
+
+    async def process_frame(self, frame, direction: FrameDirection):
+        await super().process_frame(frame, direction)
+        if isinstance(frame, InputAudioRawFrame) and self._state.get("muted"):
+            return
+        await self.push_frame(frame, direction)
+
+
 def _is_recoverable_stt_error(error: str) -> bool:
     text = (error or "").strip()
     return text.startswith("Gnani STT: ") or "no speech segment" in text.lower()
@@ -466,6 +481,7 @@ class SilentFilter(FrameProcessor):
                 await self.push_frame(LLMTextFrame(self._held), direction)
             self._reset()
             if dropped:
+                logger.info("[SIVA] assistant reply suppressed ([SILENT])")
                 await self._notify_idle()
         await self.push_frame(frame, direction)
 
@@ -488,6 +504,8 @@ class TranscriptRelay(FrameProcessor):
         data = {"type": "transcript", "role": self._role, "text": text, "final": final}
         if language:
             data["language"] = language
+        if self._role == "assistant" and final:
+            logger.info(f"[SIVA] assistant final: {text}")
         await self._rtvi.send_server_message(data)
 
     async def process_frame(self, frame, direction: FrameDirection):
@@ -500,6 +518,7 @@ class TranscriptRelay(FrameProcessor):
             elif isinstance(frame, LLMFullResponseStartFrame):
                 self._text = ""
                 self._active = True
+                logger.info("[SIVA] assistant response started")
                 await self._send("", False)
             elif isinstance(frame, LLMTextFrame) and self._active:
                 self._text += frame.text
@@ -575,6 +594,7 @@ from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 from processors import (
+    MuteGate,
     STTErrorFilter,
     ScreenOnDemand,
     SilentFilter,
@@ -681,7 +701,7 @@ PROMPT = env(
 )
 
 context = LLMContext()  # lives as long as the process, so Stop/Live keeps the history
-state = {"screen": env("SCREEN", "off") == "on"}
+state = {"screen": env("SCREEN", "off") == "on", "muted": False}
 
 
 def require_gnani_key() -> str:
@@ -764,6 +784,7 @@ def make_voice_language(tts):
 
 
 async def run_session(connection, talk_mode="handsfree"):
+    state["muted"] = False
     transport = SmallWebRTCTransport(
         webrtc_connection=connection,
         params=TransportParams(audio_in_enabled=True, audio_out_enabled=True),
@@ -795,10 +816,10 @@ async def run_session(connection, talk_mode="handsfree"):
 
     worker = PipelineWorker(
         Pipeline([
-            transport.input(), STTErrorFilter(stt), stt, TranscriptRelay("user", rtvi),
-            make_voice_language(tts), user, llm, ScreenOnDemand(context, state),
-            SilentFilter(rtvi), TranscriptRelay("assistant", rtvi), tts,
-            transport.output(), assistant,
+            transport.input(), MuteGate(state), STTErrorFilter(stt), stt,
+            TranscriptRelay("user", rtvi), make_voice_language(tts), user, llm,
+            ScreenOnDemand(context, state), SilentFilter(rtvi),
+            TranscriptRelay("assistant", rtvi), tts, transport.output(), assistant,
         ]),
         params=PipelineParams(audio_in_sample_rate=16000, audio_out_sample_rate=24000),
         idle_timeout_secs=None,
@@ -817,6 +838,8 @@ async def run_session(connection, talk_mode="handsfree"):
     async def on_message(_rtvi, message):
         if message.type == "screen":
             state["screen"] = bool((message.data or {}).get("on"))
+        elif message.type == "mute":
+            state["muted"] = bool((message.data or {}).get("muted"))
         elif message.type == "clear":
             await rtvi.interrupt_bot()
             await worker.flush_pipeline()
@@ -990,22 +1013,101 @@ export default defineConfig({
   --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
   --font-sans: "DM Sans", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
 
-  --color-canvas: #060811;
-  --color-glass: rgba(15, 19, 34, 0.56);
-  --color-glass-elevated: rgba(255, 255, 255, 0.06);
-  --color-glass-border: rgba(255, 255, 255, 0.14);
+@theme inline {
+  --color-canvas: var(--canvas);
+  --color-ink: rgb(var(--ink-rgb));
+  --color-ink-2: rgb(var(--ink-2-rgb));
+  --color-ink-3: rgb(var(--ink-3-rgb));
+  --color-ink-4: rgb(var(--ink-4-rgb));
+  --color-ink-soft: rgb(var(--ink-soft-rgb));
+  --color-ink-strong: rgb(var(--ink-strong-rgb));
+  --color-surface: rgb(var(--surface-rgb));
+  --color-line: rgb(var(--line-rgb));
+  --color-accent-1: var(--accent-1);
+  --color-accent-2: var(--accent-2);
+  --color-accent-3: var(--accent-3);
+  --color-danger: var(--danger);
+  --color-danger-text: var(--danger-text);
+  --color-signal: var(--signal);
+  --color-cta-ink: var(--cta-ink);
+  --color-btn-neutral: var(--btn-neutral);
+  --color-btn-hover: var(--btn-hover);
+}
 
-  --color-ink: #f4f6fc;
-  --color-ink-secondary: #b6c2d9;
-  --color-ink-muted: #8492af;
+:root {
+  color-scheme: dark;
+  --canvas: #050507;
+  --ink-rgb: 248, 249, 250;
+  --ink-2-rgb: 189, 193, 198;
+  --ink-3-rgb: 154, 160, 166;
+  --ink-4-rgb: 95, 99, 104;
+  --ink-soft-rgb: 189, 193, 198;
+  --ink-strong-rgb: 255, 255, 255;
+  --surface-rgb: 255, 255, 255;
+  --line-rgb: 255, 255, 255;
+  --accent-1: #4285f4;
+  --accent-2: #34a853;
+  --accent-3: #fbbc04;
+  --accent-1-rgb: 66, 133, 244;
+  --accent-2-rgb: 52, 168, 83;
+  --accent-3-rgb: 251, 188, 4;
+  --accent-text-1: #8ab4f8;
+  --accent-text-2: #81c995;
+  --accent-text-3: #fdd663;
+  --glass-1: #17171c;
+  --glass-2: #050507;
+  --glass-3: #111116;
+  --glass-shadow: rgba(0, 0, 0, 0.85);
+  --glass-inset-1: rgba(255, 255, 255, 0.06);
+  --glass-inset-2: rgba(255, 255, 255, 0.18);
+  --danger: #ea4335;
+  --danger-text: #f6aea9;
+  --signal: #f9ab00;
+  --cta-ink: #ffffff;
+  --btn-neutral: #24242b;
+  --btn-hover: #30303a;
+  --aurora-1: rgba(255, 255, 255, 0.08);
+  --aurora-2: rgba(255, 255, 255, 0.06);
+  --aurora-3: rgba(255, 255, 255, 0.025);
+}
 
-  --color-gemini-blue: #4285f4;
-  --color-gemini-sky: #7cacf8;
-  --color-gemini-violet: #9b72cb;
-  --color-gemini-rose: #d96570;
-  --color-amber-signal: #f5b041;
-  --color-crimson-signal: #f26d7d;
+[data-theme="light"] {
+  color-scheme: light;
+  --canvas: #ffffff;
+  --ink-rgb: 17, 17, 17;
+  --ink-2-rgb: 60, 64, 67;
+  --ink-3-rgb: 95, 99, 104;
+  --ink-4-rgb: 154, 160, 166;
+  --ink-soft-rgb: 95, 99, 104;
+  --ink-strong-rgb: 17, 17, 17;
+  --surface-rgb: 17, 17, 17;
+  --line-rgb: 17, 17, 17;
+  --accent-1: #4285f4;
+  --accent-2: #34a853;
+  --accent-3: #fbbc04;
+  --accent-1-rgb: 66, 133, 244;
+  --accent-2-rgb: 52, 168, 83;
+  --accent-3-rgb: 251, 188, 4;
+  --accent-text-1: #1a73e8;
+  --accent-text-2: #1e8e3e;
+  --accent-text-3: #b06000;
+  --glass-1: #ffffff;
+  --glass-2: #f4f5f7;
+  --glass-3: #ffffff;
+  --glass-shadow: rgba(60, 64, 67, 0.22);
+  --glass-inset-1: rgba(255, 255, 255, 0.65);
+  --glass-inset-2: rgba(255, 255, 255, 0.9);
+  --danger: #ea4335;
+  --danger-text: #c5221f;
+  --signal: #b06000;
+  --cta-ink: #ffffff;
+  --btn-neutral: #e8eaed;
+  --btn-hover: #dde0e4;
+  --aurora-1: rgba(66, 133, 244, 0.12);
+  --aurora-2: rgba(52, 168, 83, 0.1);
+  --aurora-3: rgba(251, 188, 4, 0.06);
 }
 
 @layer base {
@@ -1017,7 +1119,7 @@ export default defineConfig({
     padding: 0;
     font-family: var(--font-sans);
     background-color: transparent;
-    color: var(--color-ink);
+    color: rgb(var(--ink-rgb));
   }
 
   body {
@@ -1027,7 +1129,7 @@ export default defineConfig({
 
   .transcript-scroll {
     scrollbar-width: thin;
-    scrollbar-color: rgba(155, 114, 203, 0.28) transparent;
+    scrollbar-color: rgba(var(--accent-3-rgb), 0.28) transparent;
   }
 
   .transcript-scroll::-webkit-scrollbar {
@@ -1039,12 +1141,20 @@ export default defineConfig({
   }
 
   .transcript-scroll::-webkit-scrollbar-thumb {
-    background: linear-gradient(180deg, rgba(66, 133, 244, 0.35), rgba(155, 114, 203, 0.35));
+    background: linear-gradient(
+      180deg,
+      rgba(var(--accent-1-rgb), 0.35),
+      rgba(var(--accent-3-rgb), 0.35)
+    );
     border-radius: 9999px;
   }
 
   .transcript-scroll::-webkit-scrollbar-thumb:hover {
-    background: linear-gradient(180deg, rgba(124, 172, 248, 0.55), rgba(155, 114, 203, 0.55));
+    background: linear-gradient(
+      180deg,
+      rgba(var(--accent-1-rgb), 0.55),
+      rgba(var(--accent-3-rgb), 0.55)
+    );
   }
 
   .no-drag {
@@ -1055,34 +1165,51 @@ export default defineConfig({
   .gemini-glass {
     background: linear-gradient(
       145deg,
-      rgba(14, 14, 16, 0.86) 0%,
-      rgba(5, 5, 7, 0.82) 52%,
-      rgba(10, 10, 12, 0.86) 100%
+      var(--glass-1) 0%,
+      var(--glass-2) 52%,
+      var(--glass-3) 100%
     );
-    backdrop-filter: blur(28px) saturate(155%);
-    -webkit-backdrop-filter: blur(28px) saturate(155%);
     box-shadow:
-      0 28px 80px -20px rgba(0, 0, 0, 0.85),
-      0 0 0 1px rgba(255, 255, 255, 0.06) inset,
-      0 1px 0 0 rgba(255, 255, 255, 0.18) inset;
+      0 0 0 1px var(--glass-inset-1) inset,
+      0 1px 0 0 var(--glass-inset-2) inset;
+  }
+
+  .siva-aurora-a {
+    background: radial-gradient(circle, var(--aurora-1) 0%, transparent 70%);
+  }
+
+  .siva-aurora-b {
+    background: radial-gradient(
+      circle,
+      var(--aurora-2) 0%,
+      var(--aurora-3) 45%,
+      transparent 72%
+    );
   }
 
   .gemini-cta {
-    background: linear-gradient(115deg, #4285f4 0%, #7d74e2 54%, #9b72cb 100%);
-    box-shadow:
-      0 8px 24px -8px rgba(66, 133, 244, 0.58),
-      0 1px 0 0 rgba(255, 255, 255, 0.28) inset;
+    background: linear-gradient(
+      115deg,
+      #4285f4 0%,
+      #ea4335 34%,
+      #fbbc04 67%,
+      #34a853 100%
+    );
+    box-shadow: 0 1px 0 0 rgba(255, 255, 255, 0.28) inset;
   }
 
   .gemini-cta:hover {
-    background: linear-gradient(115deg, #5a97f8 0%, #8e85ea 54%, #ad84da 100%);
-    box-shadow:
-      0 10px 28px -6px rgba(124, 172, 248, 0.62),
-      0 1px 0 0 rgba(255, 255, 255, 0.34) inset;
+    filter: brightness(1.08);
+    box-shadow: 0 1px 0 0 rgba(255, 255, 255, 0.34) inset;
   }
 
   .gemini-text-gradient {
-    background: linear-gradient(100deg, #8ab4f8 0%, #c4a4f5 60%, #e49aa2 100%);
+    background: linear-gradient(
+      100deg,
+      var(--accent-text-1) 0%,
+      var(--accent-text-2) 60%,
+      var(--accent-text-3) 100%
+    );
     -webkit-background-clip: text;
     background-clip: text;
     color: transparent;
@@ -1529,6 +1656,7 @@ export function useVoice() {
 
   async function goLive() {
     const mode = talkModeRef.current;
+    console.info("[SIVA] going live", mode);
     sessionMode.current = mode;
     holding.current = false;
     dispatch({ type: "START_REQUESTED", mode });
@@ -1540,8 +1668,10 @@ export function useVoice() {
       callbacks: {
         onBotReady: () => {
           if (client.current !== current) return;
+          console.info("[SIVA] bot ready");
           ready.current = true;
           current.sendClientMessage("screen", { on: screen.current });
+          current.sendClientMessage("mute", { muted: muted.current });
           const localTrack = current.tracks().local.audio;
           if (localTrack && (mode !== "ptt" || holding.current)) startMicMeter(localTrack);
           if (mode === "ptt") {
@@ -1562,6 +1692,7 @@ export function useVoice() {
         onTrackStarted: (track, participant) => {
           if (client.current !== current) return;
           if (track.kind !== "audio") return;
+          console.info("[SIVA] audio track started", participant?.local ? "local" : "remote");
           if (participant?.local) {
             startMicMeter(track);
             return;
@@ -1575,6 +1706,7 @@ export function useVoice() {
         onTrackStopped: (track, participant) => {
           if (client.current !== current) return;
           if (track.kind !== "audio") return;
+          console.info("[SIVA] audio track stopped", participant?.local ? "local" : "remote");
           if (participant?.local) {
             if (micMeter.current?.track === track) {
               stopMicMeter();
@@ -1593,23 +1725,28 @@ export function useVoice() {
         },
         onBotStartedSpeaking: () => {
           if (client.current !== current) return;
+          console.info("[SIVA] bot started speaking");
           dispatch({ type: "SET_STATUS", status: "Speaking" });
         },
         onBotStoppedSpeaking: () => {
           if (client.current !== current) return;
+          console.info("[SIVA] bot stopped speaking");
           dispatch({ type: "SET_STATUS", status: "Listening" });
         },
         onUserStartedSpeaking: () => {
           if (client.current !== current) return;
+          console.info("[SIVA] user started speaking");
           dispatch({ type: "ASSISTANT_INTERRUPT" });
           dispatch({ type: "SET_STATUS", status: "Hearing you" });
         },
         onUserStoppedSpeaking: () => {
           if (client.current !== current) return;
+          console.info("[SIVA] user stopped speaking");
           dispatch({ type: "SET_STATUS", status: "Thinking" });
         },
         onBotInterrupted: () => {
           if (client.current !== current) return;
+          console.info("[SIVA] bot interrupted");
           dispatch({ type: "ASSISTANT_INTERRUPT" });
         },
         onClientUserAudioLevel: (level) => {
@@ -1624,11 +1761,13 @@ export function useVoice() {
         },
         onError: (message) => {
           if (client.current !== current) return;
+          console.error("[SIVA] error", message);
           void fail(formatError(message));
         },
         onServerMessage: (data) => {
           if (client.current !== current) return;
           if (data?.type === "turn") {
+            console.info("[SIVA] turn", data.state);
             if (data.state === "idle") {
               dispatch({ type: "SET_STATUS", status: "Listening" });
             }
@@ -1638,6 +1777,11 @@ export function useVoice() {
           const text = typeof data.text === "string" ? data.text : "";
           const final = Boolean(data.final);
           const language = typeof data.language === "string" ? data.language : undefined;
+          console.info(
+            `[SIVA] ${data.role} ${final ? "final" : "delta"}:`,
+            text,
+            language ? `(${language})` : ""
+          );
 
           if (data.role === "user") {
             if (final) {
@@ -1661,7 +1805,10 @@ export function useVoice() {
           }
         },
         onDisconnected: () => {
-          if (client.current === current) void stop();
+          if (client.current === current) {
+            console.info("[SIVA] disconnected");
+            void stop();
+          }
         },
       },
     });
@@ -1745,10 +1892,14 @@ export function useVoice() {
 
   function toggleMute() {
     const next = !muted.current;
+    console.info("[SIVA] mute", next);
     muted.current = next;
     dispatch({ type: "SET_MUTED", muted: next });
     if (next) {
       setLevels((prev) => ({ ...prev, user: 0 }));
+    }
+    if (client.current && ready.current) {
+      client.current.sendClientMessage("mute", { muted: next });
     }
     syncMicGate();
   }
@@ -1847,18 +1998,23 @@ export function useVoice() {
 ```tsx
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
-  ChevronDown,
+  Captions,
   Loader2,
-  Mic,
-  MicOff,
-  Monitor,
-  MonitorOff,
-  Power,
+  Minus,
   Radio,
   Settings,
   Square,
+  X,
 } from "lucide-react";
 import { getSessionButtonState, isSessionRunningOrStarting } from "./core/session";
+import {
+  applyTheme,
+  readSavedTheme,
+  saveTheme,
+  watchSystemTheme,
+  type ThemeId,
+} from "./core/theme";
+import { MicFilled, MicOffFilled, MonitorFilled, MonitorOffFilled } from "./components/FilledIcons";
 import { SettingsPanel } from "./components/SettingsPanel";
 import { StatusIndicator } from "./components/StatusIndicator";
 import { TranscriptPanel } from "./components/TranscriptPanel";
@@ -1868,6 +2024,7 @@ import {
   isTauriEnvironment,
   isToggleLiveShortcut,
   listenHostEvents,
+  minimizeToTray,
   requestAppQuit,
   resizeWindowHeight,
   startWindowDrag,
@@ -1900,6 +2057,17 @@ export default function App() {
   const [isQuit, setIsQuit] = useState(false);
   const [isTranscriptOpen, setIsTranscriptOpen] = useState(false);
   const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [theme, setTheme] = useState<ThemeId>(readSavedTheme);
+
+  useEffect(() => {
+    const sync = () => {
+      applyTheme(theme);
+      saveTheme(theme);
+    };
+    sync();
+    if (theme !== "system") return;
+    return watchSystemTheme(sync);
+  }, [theme]);
 
   const mainRef = useRef<HTMLElement | null>(null);
   const isTauri = isTauriEnvironment();
@@ -2123,21 +2291,21 @@ export default function App() {
 
   if (isQuit) {
     return (
-      <main className="relative min-h-screen w-full bg-[#060811] flex items-center justify-center p-4 overflow-hidden">
+      <main className="relative min-h-screen w-full bg-canvas flex items-center justify-center p-4 overflow-hidden">
         <div
           aria-hidden="true"
-          className="pointer-events-none absolute -top-20 left-1/2 -translate-x-1/2 w-[520px] h-[360px] rounded-full bg-[radial-gradient(circle,rgba(255,255,255,0.07)_0%,rgba(255,255,255,0.03)_45%,transparent_72%)] blur-2xl"
+          className="siva-aurora-b pointer-events-none absolute -top-20 left-1/2 -translate-x-1/2 w-[520px] h-[360px] rounded-full blur-2xl"
         />
-        <div className="relative w-[300px] rounded-2xl border border-white/[0.14] gemini-glass px-6 py-6 text-center flex flex-col items-center">
+        <div className="relative w-[300px] rounded-2xl border border-line/14 gemini-glass px-6 py-6 text-center flex flex-col items-center">
           <SivaIcon size="lg" className="mb-3" />
           <p className="font-display text-[13px] font-bold tracking-[0.14em] gemini-text-gradient">
             SIVA
           </p>
-          <p className="mt-1.5 text-[12.5px] text-[#9AA8C5]">Closed</p>
+          <p className="mt-1.5 text-[12.5px] text-ink-soft">Closed</p>
           <button
             type="button"
             onClick={() => setIsQuit(false)}
-            className="mt-4 inline-flex items-center justify-center px-4 py-1.5 min-h-[34px] rounded-lg bg-white/[0.08] hover:bg-white/[0.14] border border-white/[0.12] text-[12.5px] font-medium text-[#F4F6FC] transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] whitespace-nowrap cursor-pointer"
+            className="mt-4 inline-flex items-center justify-center px-4 py-1.5 min-h-[34px] rounded-lg bg-btn-neutral hover:bg-btn-hover text-[12.5px] font-medium text-ink transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 whitespace-nowrap cursor-pointer"
           >
             Reopen
           </button>
@@ -2151,13 +2319,13 @@ export default function App() {
       className={`relative w-full flex justify-center overflow-hidden ${
         isTauri
           ? "items-start bg-transparent"
-          : "min-h-screen items-center bg-[#060811] p-4"
+          : "min-h-screen items-center bg-canvas p-4"
       }`}
     >
       {!isTauri && (
         <div aria-hidden="true" className="pointer-events-none fixed inset-0 overflow-hidden">
-          <div className="animate-gemini-aurora absolute top-[24%] left-[28%] w-[440px] h-[440px] rounded-full bg-[radial-gradient(circle,rgba(255,255,255,0.08)_0%,transparent_70%)] blur-3xl" />
-          <div className="animate-gemini-aurora absolute bottom-[22%] right-[26%] w-[460px] h-[420px] rounded-full bg-[radial-gradient(circle,rgba(255,255,255,0.06)_0%,rgba(255,255,255,0.025)_45%,transparent_72%)] blur-3xl [animation-delay:-4s]" />
+          <div className="siva-aurora-a animate-gemini-aurora absolute top-[24%] left-[28%] w-[440px] h-[440px] rounded-full blur-3xl" />
+          <div className="siva-aurora-b animate-gemini-aurora absolute bottom-[22%] right-[26%] w-[460px] h-[420px] rounded-full blur-3xl [animation-delay:-4s]" />
         </div>
       )}
 
@@ -2167,7 +2335,7 @@ export default function App() {
         data-app-state={state.status}
         data-transcript-open={isTranscriptOpen ? "true" : "false"}
         aria-label="SIVA voice companion"
-        className={`relative z-10 flex flex-col overflow-hidden gemini-glass border border-white/[0.14] ${
+        className={`relative z-10 flex flex-col overflow-hidden gemini-glass border border-line/14 ${
           isTauri
             ? "w-screen rounded-2xl"
             : "w-full max-w-[388px] rounded-[22px]"
@@ -2177,10 +2345,10 @@ export default function App() {
           aria-hidden="true"
           className={`h-[1.5px] w-full shrink-0 transition-opacity duration-300 ${
             sessionActive
-              ? "opacity-100 bg-gradient-to-r from-[#4285F4]/80 via-[#9B72CB]/90 to-[#D96570]/75"
+              ? "opacity-100 bg-gradient-to-r from-accent-1/80 via-accent-3/90 to-accent-2/75"
               : state.status === "Error"
-                ? "opacity-100 bg-gradient-to-r from-[#F26D7D]/70 via-[#F26D7D]/95 to-[#F26D7D]/70"
-                : "opacity-40 bg-gradient-to-r from-transparent via-white/30 to-transparent"
+                ? "opacity-100 bg-gradient-to-r from-danger/70 via-danger/95 to-danger/70"
+                : "opacity-40 bg-gradient-to-r from-transparent via-ink/30 to-transparent"
           }`}
         />
 
@@ -2191,7 +2359,7 @@ export default function App() {
               <h1 className="font-display text-[13px] font-bold tracking-[0.14em] gemini-text-gradient whitespace-nowrap shrink-0 select-none">
                 SIVA
               </h1>
-              <span className="text-white/20 select-none" aria-hidden="true">
+              <span className="text-ink-4/50 select-none" aria-hidden="true">
                 ·
               </span>
               <StatusIndicator
@@ -2205,45 +2373,12 @@ export default function App() {
             <div className="flex items-center gap-1 shrink-0 no-drag">
               <button
                 type="button"
-                onClick={handleToggleTranscript}
-                aria-expanded={isTranscriptOpen}
-                aria-controls="siva-transcript-region"
-                aria-label={isTranscriptOpen ? "Hide transcript" : "Show transcript"}
-                title={isTranscriptOpen ? "Hide transcript" : "Show transcript"}
-                className={`h-7 px-2 rounded-lg inline-flex items-center gap-1 text-[11.5px] font-medium transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] whitespace-nowrap cursor-pointer ${
-                  isTranscriptOpen
-                    ? "bg-white/[0.11] text-[#E8F0FE]"
-                    : "text-[#9AA8C5] hover:text-[#F4F6FC] hover:bg-white/[0.08]"
-                }`}
+                onClick={() => void minimizeToTray()}
+                aria-label="Minimize to tray"
+                title="Minimize to tray"
+                className="w-7 h-7 rounded-lg inline-flex items-center justify-center bg-btn-neutral hover:bg-btn-hover text-ink hover:text-ink-strong transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 shrink-0 cursor-pointer"
               >
-                <span>Transcript</span>
-                {!isTranscriptOpen && state.transcripts.length > 0 && (
-                  <span className="font-mono text-[10.5px] text-[#8AB4F8] tabular-nums">
-                    {state.transcripts.length}
-                  </span>
-                )}
-                <ChevronDown
-                  className={`w-3.5 h-3.5 transition-transform duration-200 ${
-                    isTranscriptOpen ? "rotate-180" : "rotate-0"
-                  }`}
-                  aria-hidden="true"
-                />
-              </button>
-
-              <button
-                type="button"
-                onClick={handleToggleSettings}
-                aria-expanded={isSettingsOpen}
-                aria-controls="siva-settings-region"
-                aria-label={isSettingsOpen ? "Hide settings" : "Show settings"}
-                title="Settings"
-                className={`w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] shrink-0 cursor-pointer ${
-                  isSettingsOpen
-                    ? "bg-white/[0.11] text-[#E8F0FE]"
-                    : "text-[#9AA8C5] hover:text-[#F4F6FC] hover:bg-white/[0.08]"
-                }`}
-              >
-                <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+                <Minus className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
 
               <button
@@ -2251,15 +2386,15 @@ export default function App() {
                 onClick={handleQuit}
                 aria-label="Quit SIVA"
                 title="Quit"
-                className="w-7 h-7 rounded-lg inline-flex items-center justify-center text-[#8492AF] hover:text-[#FFC2C9] hover:bg-[#F26D7D]/15 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F26D7D] shrink-0 cursor-pointer"
+                className="w-7 h-7 rounded-lg inline-flex items-center justify-center bg-btn-neutral hover:bg-danger text-ink hover:text-white transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger shrink-0 cursor-pointer"
               >
-                <Power className="w-3.5 h-3.5" aria-hidden="true" />
+                <X className="w-3.5 h-3.5" aria-hidden="true" />
               </button>
             </div>
           </div>
 
           {state.status === "Error" && state.errorMessage && (
-            <p className="px-4 pb-2 text-[12px] leading-snug text-[#FFC2C9] break-words">
+            <p className="px-4 pb-2 text-[12px] leading-snug text-danger-text break-words">
               {state.errorMessage}
             </p>
           )}
@@ -2267,7 +2402,12 @@ export default function App() {
 
         <div className="flex flex-col gap-2 px-3.5 pb-3 pt-1 shrink-0 no-drag">
           <div className="flex items-center gap-2">
-            <VoiceOrb status={state.status} muted={state.muted} audioLevel={audioLevel} compact />
+            <VoiceOrb
+              status={state.status}
+              muted={state.muted}
+              audioLevel={audioLevel}
+              compact
+            />
 
             {pttLive ? (
               <>
@@ -2285,11 +2425,11 @@ export default function App() {
                   title={state.muted ? "Unmute to talk" : `Hold to talk (hold ${shortcutLabel})`}
                   className={`flex-1 min-h-[40px] px-4 rounded-xl inline-flex items-center justify-center gap-2 text-[13.5px] font-semibold tracking-[0.01em] transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed disabled:opacity-50 select-none touch-none ${
                     pttHeld
-                      ? "bg-[#4285F4]/28 text-[#E8F0FE] border border-[#7CACF8]/60 focus-visible:outline-[#7CACF8]"
-                      : "gemini-cta text-white active:scale-[0.985] focus-visible:outline-[#7CACF8]"
+                      ? "bg-accent-2 text-white focus-visible:outline-accent-2"
+                      : "bg-accent-3 hover:bg-accent-3/90 active:bg-accent-2 text-white active:scale-[0.985] focus-visible:outline-accent-3"
                   }`}
                 >
-                  <Mic className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <MicFilled className="w-3.5 h-3.5 shrink-0" />
                   <span>{pttHeld ? "Talking…" : "Hold to talk"}</span>
                 </button>
                 <button
@@ -2297,7 +2437,7 @@ export default function App() {
                   onClick={handleToggleLive}
                   aria-label="Stop voice session"
                   title="Stop"
-                  className="w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center bg-[#D96570]/16 hover:bg-[#D96570]/24 text-[#FFC2C9] border border-[#D96570]/42 transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F26D7D] shrink-0 cursor-pointer"
+                  className="w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center bg-danger hover:bg-danger/90 text-white transition-all duration-150 active:scale-[0.985] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-danger shrink-0 cursor-pointer"
                 >
                   <Square className="w-3 h-3 fill-current" aria-hidden="true" />
                 </button>
@@ -2323,10 +2463,10 @@ export default function App() {
                 }
                 className={`flex-1 min-h-[40px] px-4 rounded-xl inline-flex items-center justify-center gap-2 text-[13.5px] font-semibold tracking-[0.01em] transition-all duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 whitespace-nowrap cursor-pointer disabled:cursor-not-allowed ${
                   buttonState.label === "Starting"
-                    ? "bg-white/[0.08] text-[#DFD0FA] border border-[#9B72CB]/35 opacity-90"
+                    ? "bg-accent-2 text-white"
                     : buttonState.label === "Stop"
-                      ? "bg-[#D96570]/16 hover:bg-[#D96570]/24 text-[#FFC2C9] border border-[#D96570]/42 focus-visible:outline-[#F26D7D]"
-                      : "gemini-cta text-white active:scale-[0.985] focus-visible:outline-[#7CACF8]"
+                      ? "bg-danger hover:bg-danger/90 text-white focus-visible:outline-danger"
+                      : "gemini-cta text-cta-ink active:scale-[0.985] focus-visible:outline-accent-2"
                 }`}
               >
                 {buttonState.label === "Starting" ? (
@@ -2346,16 +2486,16 @@ export default function App() {
               aria-pressed={state.screenEnabled}
               aria-label={state.screenEnabled ? "Turn screen off" : "Turn screen on"}
               title={state.screenEnabled ? "Screen on" : "Screen off"}
-              className={`w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] shrink-0 cursor-pointer ${
+              className={`w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 shrink-0 cursor-pointer ${
                 state.screenEnabled
-                  ? "bg-[#4285F4]/20 hover:bg-[#4285F4]/28 text-[#8AB4F8] border-[#7CACF8]/45"
-                  : "bg-white/[0.05] hover:bg-white/[0.1] text-[#9AA8C5] border-white/[0.11]"
+                  ? "bg-accent-1 hover:bg-accent-1/90 text-white"
+                  : "bg-btn-neutral hover:bg-btn-hover text-ink"
               }`}
             >
               {state.screenEnabled ? (
-                <Monitor className="w-4 h-4" aria-hidden="true" />
+                <MonitorFilled className="w-4 h-4" />
               ) : (
-                <MonitorOff className="w-4 h-4" aria-hidden="true" />
+                <MonitorOffFilled className="w-4 h-4" />
               )}
             </button>
 
@@ -2365,35 +2505,60 @@ export default function App() {
               aria-pressed={state.muted}
               aria-label={state.muted ? "Unmute microphone" : "Mute microphone"}
               title={state.muted ? "Muted — click to unmute" : "Mute"}
-              className={`w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center border transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#F5B041] shrink-0 cursor-pointer ${
+              className={`w-[40px] h-[40px] rounded-xl inline-flex items-center justify-center transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-signal shrink-0 cursor-pointer ${
                 state.muted
-                  ? "bg-[#F5B041]/18 hover:bg-[#F5B041]/26 text-[#F5B041] border-[#F5B041]/42"
-                  : "bg-white/[0.05] hover:bg-white/[0.1] text-[#9AA8C5] border-white/[0.11]"
+                  ? "bg-signal hover:bg-signal/90 text-white"
+                  : "bg-btn-neutral hover:bg-btn-hover text-ink"
               }`}
             >
               {state.muted ? (
-                <MicOff className="w-4 h-4" aria-hidden="true" />
+                <MicOffFilled className="w-4 h-4" />
               ) : (
-                <Mic className="w-4 h-4" aria-hidden="true" />
+                <MicFilled className="w-4 h-4" />
               )}
             </button>
           </div>
 
-          <p className="text-center text-[11px] text-[#8492AF]/85 select-none leading-none">
-            {pttLive ? (
-              <>
-                <span>Hold</span>{" "}
-                <span className="font-mono text-[10.5px] text-[#A8B4CC]">{shortcutLabel}</span>{" "}
-                <span>to talk</span>
-              </>
-            ) : (
-              <span className="font-mono text-[10.5px] text-[#A8B4CC]">{shortcutLabel}</span>
-            )}
-            <span className="mx-1.5 text-white/25" aria-hidden="true">
-              ·
-            </span>
-            <span>Drag anywhere</span>
-          </p>
+          <div className="flex items-center justify-start gap-2">
+            <div className="flex items-center gap-1 shrink-0">
+              <button
+                type="button"
+                onClick={handleToggleTranscript}
+                aria-expanded={isTranscriptOpen}
+                aria-controls="siva-transcript-region"
+                aria-label={isTranscriptOpen ? "Hide transcript" : "Show transcript"}
+                title={isTranscriptOpen ? "Hide transcript" : "Show transcript"}
+                className={`relative w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 shrink-0 cursor-pointer ${
+                  isTranscriptOpen
+                    ? "bg-accent-1 text-white"
+                    : "bg-btn-neutral hover:bg-btn-hover text-ink hover:text-ink-strong"
+                }`}
+              >
+                <Captions className="w-3.5 h-3.5" aria-hidden="true" />
+                {!isTranscriptOpen && state.transcripts.length > 0 && (
+                  <span className="absolute -top-1 -right-1 min-w-[14px] h-[14px] px-0.5 rounded-full bg-accent-1 text-white text-[9px] font-semibold leading-none inline-flex items-center justify-center tabular-nums">
+                    {state.transcripts.length}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={handleToggleSettings}
+                aria-expanded={isSettingsOpen}
+                aria-controls="siva-settings-region"
+                aria-label={isSettingsOpen ? "Hide settings" : "Show settings"}
+                title="Settings"
+                className={`w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 shrink-0 cursor-pointer ${
+                  isSettingsOpen
+                    ? "bg-accent-1 text-white"
+                    : "bg-btn-neutral hover:bg-btn-hover text-ink hover:text-ink-strong"
+                }`}
+              >
+                <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
         </div>
 
         <div
@@ -2415,6 +2580,9 @@ export default function App() {
               onRefreshDevices={() => refreshDevices(true)}
               talkMode={talkMode}
               onSelectTalkMode={selectTalkMode}
+              theme={theme}
+              onSelectTheme={setTheme}
+              shortcutLabel={shortcutLabel}
             />
           </div>
         </div>
@@ -2494,7 +2662,7 @@ use std::{
 };
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     AppHandle, Emitter, Manager, PhysicalPosition, RunEvent, State,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, ShortcutState};
@@ -2527,6 +2695,22 @@ fn quit(app: AppHandle) {
 }
 
 #[tauri::command]
+fn minimize_to_tray(app: AppHandle) -> Result<(), String> {
+    let window = app
+        .get_webview_window("main")
+        .ok_or_else(|| "main window not found".to_string())?;
+    window.hide().map_err(|e| e.to_string())
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
 fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
     let window = app
         .get_webview_window("main")
@@ -2537,18 +2721,10 @@ fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
     if size.height == new_height {
         return Ok(());
     }
-    let position = window.outer_position().map_err(|e| e.to_string())?;
-    let new_y = position.y + size.height as i32 - new_height as i32;
     window
         .set_size(tauri::Size::Physical(tauri::PhysicalSize::new(
             size.width,
             new_height,
-        )))
-        .map_err(|e| e.to_string())?;
-    window
-        .set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
-            position.x,
-            new_y,
         )))
         .map_err(|e| e.to_string())?;
     Ok(())
@@ -2585,7 +2761,12 @@ pub fn run() {
     let token = uuid::Uuid::new_v4().simple().to_string();
     let app = tauri::Builder::default()
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .invoke_handler(tauri::generate_handler![engine_info, quit, set_window_height])
+        .invoke_handler(tauri::generate_handler![
+            engine_info,
+            quit,
+            minimize_to_tray,
+            set_window_height
+        ])
         .setup(move |app| {
             let port = TcpListener::bind("127.0.0.1:0")
                 .and_then(|listener| listener.local_addr())
@@ -2611,18 +2792,30 @@ pub fn run() {
                     }
                 })?;
 
+            let show = MenuItem::with_id(app, "show", "Show SIVA", true, None::<&str>)?;
             let toggle = MenuItem::with_id(app, "toggle", "Live / Stop", true, None::<&str>)?;
             let exit = MenuItem::with_id(app, "exit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&toggle, &exit])?;
+            let menu = Menu::with_items(app, &[&show, &toggle, &exit])?;
             TrayIconBuilder::new()
                 .icon(app.default_window_icon().expect("icon").clone())
                 .menu(&menu)
                 .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => show_main_window(app),
                     "toggle" => {
                         let _ = app.emit("toggle-live", ());
                     }
                     "exit" => app.exit(0),
                     _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
                 })
                 .build(app)?;
 
@@ -2751,6 +2944,13 @@ export async function resizeWindowHeight(height: number): Promise<void> {
   if (!isTauriEnvironment()) return;
   try {
     await invoke("set_window_height", { height });
+  } catch {}
+}
+
+export async function minimizeToTray(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  try {
+    await invoke("minimize_to_tray");
   } catch {}
 }
 
@@ -3409,9 +3609,25 @@ interface Palette {
   primary: string;
   secondary: string;
   accent: string;
+  quaternary: string;
   core: string;
   ringAlpha: number;
 }
+
+const ORB_COLORS = {
+  primary: "66, 133, 244",
+  secondary: "52, 168, 83",
+  accent: "251, 188, 4",
+  quaternary: "234, 67, 53",
+  core: "5, 5, 7",
+};
+
+const RING_ARCS = [
+  { color: "66, 133, 244", center: Math.PI * 1.25 },
+  { color: "234, 67, 53", center: Math.PI * 1.75 },
+  { color: "251, 188, 4", center: Math.PI * 0.25 },
+  { color: "52, 168, 83", center: Math.PI * 0.75 },
+];
 
 function getPalette(status: SessionStatus, muted: boolean): Palette {
   if (status === "Error") {
@@ -3419,6 +3635,7 @@ function getPalette(status: SessionStatus, muted: boolean): Palette {
       primary: "242, 109, 125",
       secondary: "255, 165, 174",
       accent: "255, 200, 205",
+      quaternary: "255, 230, 235",
       core: "30, 8, 14",
       ringAlpha: 0.76,
     };
@@ -3428,6 +3645,7 @@ function getPalette(status: SessionStatus, muted: boolean): Palette {
       primary: "245, 176, 65",
       secondary: "253, 210, 120",
       accent: "255, 230, 170",
+      quaternary: "255, 245, 210",
       core: "24, 16, 6",
       ringAlpha: 0.54,
     };
@@ -3436,52 +3654,58 @@ function getPalette(status: SessionStatus, muted: boolean): Palette {
     case "Starting":
     case "Thinking":
       return {
-        primary: "155, 114, 203",
-        secondary: "124, 172, 248",
-        accent: "180, 160, 255",
-        core: "14, 12, 34",
+        primary: ORB_COLORS.secondary,
+        secondary: ORB_COLORS.primary,
+        accent: ORB_COLORS.accent,
+        quaternary: ORB_COLORS.quaternary,
+        core: ORB_COLORS.core,
         ringAlpha: 0.76,
       };
     case "Hearing you":
       return {
-        primary: "66, 133, 244",
-        secondary: "155, 114, 203",
-        accent: "124, 220, 255",
-        core: "8, 16, 36",
+        primary: ORB_COLORS.primary,
+        secondary: ORB_COLORS.secondary,
+        accent: ORB_COLORS.accent,
+        quaternary: ORB_COLORS.quaternary,
+        core: ORB_COLORS.core,
         ringAlpha: 0.9,
       };
     case "Speaking":
       return {
-        primary: "124, 172, 248",
-        secondary: "190, 120, 220",
-        accent: "140, 215, 255",
-        core: "14, 10, 34",
+        primary: ORB_COLORS.secondary,
+        secondary: ORB_COLORS.accent,
+        accent: ORB_COLORS.primary,
+        quaternary: ORB_COLORS.quaternary,
+        core: ORB_COLORS.core,
         ringAlpha: 0.92,
       };
     case "Ready":
       return {
-        primary: "66, 133, 244",
-        secondary: "155, 114, 203",
-        accent: "124, 220, 255",
-        core: "8, 16, 36",
+        primary: ORB_COLORS.primary,
+        secondary: ORB_COLORS.secondary,
+        accent: ORB_COLORS.accent,
+        quaternary: ORB_COLORS.quaternary,
+        core: ORB_COLORS.core,
         ringAlpha: 0.5,
       };
     case "Listening":
       return {
-        primary: "66, 133, 244",
-        secondary: "155, 114, 203",
-        accent: "124, 220, 255",
-        core: "8, 16, 36",
+        primary: ORB_COLORS.primary,
+        secondary: ORB_COLORS.secondary,
+        accent: ORB_COLORS.accent,
+        quaternary: ORB_COLORS.quaternary,
+        core: ORB_COLORS.core,
         ringAlpha: 0.72,
       };
     case "Stopped":
     default:
       return {
-        primary: "120, 140, 180",
-        secondary: "90, 100, 140",
-        accent: "150, 170, 210",
-        core: "10, 14, 24",
-        ringAlpha: 0.36,
+        primary: "170, 190, 230",
+        secondary: "140, 160, 200",
+        accent: "200, 220, 250",
+        quaternary: "220, 235, 255",
+        core: "18, 24, 40",
+        ringAlpha: 0.8,
       };
   }
 }
@@ -3557,7 +3781,7 @@ export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOr
             ? 0.14
             : isReady
               ? 0.04
-              : 0.02;
+              : 0.06;
 
       if (prefersReducedMotion) {
         smoothLevel = baseTarget;
@@ -3586,7 +3810,7 @@ export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOr
               : 0.2;
       const waveSpeed = phase * (0.8 + energy * 1.1);
 
-      const auraStrength = isStopped ? 0.5 : isMuted ? 0.7 : isError ? 0.8 : 1;
+      const auraStrength = isStopped ? 0.75 : isMuted ? 0.8 : isError ? 0.85 : 1;
       const auraRadius = minDim * 0.5;
       const aura = ctx.createRadialGradient(cx, cy, orbRadius * 0.65, cx, cy, auraRadius);
       aura.addColorStop(
@@ -3639,7 +3863,7 @@ export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOr
 
       const waveAmplitude = orbRadius * (0.15 + smoothLevel * 0.22);
       const waveBase = cy + orbRadius * (0.12 - smoothLevel * 0.18);
-      const waveStrength = isStopped ? 0.35 : isMuted ? 0.55 : isError ? 0.7 : 1;
+      const waveStrength = isStopped ? 0.8 : isMuted ? 0.7 : isError ? 0.8 : 1;
 
       const drawWave = (
         baseOffset: number,
@@ -3671,10 +3895,11 @@ export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOr
         ctx.closePath();
         const grad = ctx.createLinearGradient(cx - orbRadius, cy, cx + orbRadius, cy);
         grad.addColorStop(0, `rgba(${palette.accent}, ${0.04 * alphaScale})`);
-        grad.addColorStop(0.28, `rgba(${palette.accent}, ${0.86 * alphaScale})`);
-        grad.addColorStop(0.55, `rgba(${palette.primary}, ${0.8 * alphaScale})`);
-        grad.addColorStop(0.82, `rgba(${palette.secondary}, ${0.76 * alphaScale})`);
-        grad.addColorStop(1, `rgba(${palette.secondary}, ${0.06 * alphaScale})`);
+        grad.addColorStop(0.22, `rgba(${palette.accent}, ${0.86 * alphaScale})`);
+        grad.addColorStop(0.45, `rgba(${palette.primary}, ${0.82 * alphaScale})`);
+        grad.addColorStop(0.68, `rgba(${palette.secondary}, ${0.78 * alphaScale})`);
+        grad.addColorStop(0.88, `rgba(${palette.quaternary}, ${0.72 * alphaScale})`);
+        grad.addColorStop(1, `rgba(${palette.quaternary}, ${0.06 * alphaScale})`);
         ctx.fillStyle = grad;
         if (blur > 0) {
           ctx.shadowColor = `rgba(${palette.accent}, ${0.5 * alphaScale})`;
@@ -3716,26 +3941,27 @@ export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOr
 
       ctx.restore();
 
-      ctx.strokeStyle = `rgba(${palette.accent}, ${palette.ringAlpha * (0.55 + smoothLevel * 0.35)})`;
-      ctx.lineWidth = isCompact ? 1.1 : 1.6;
-      ctx.beginPath();
-      ctx.arc(cx, cy, orbRadius, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.strokeStyle = `rgba(255, 255, 255, ${isStopped || isMuted ? 0.08 : 0.18})`;
-      ctx.lineWidth = isCompact ? 0.7 : 1;
+      const ringRadius = orbRadius * 1.16;
+      const ringWidth = isCompact ? 1.8 : 2.6;
+      const ringAlpha =
+        (isStopped ? 0.85 : isMuted ? 0.7 : isError ? 0.8 : 0.9) *
+        (0.75 + smoothLevel * 0.25);
+      const ringRotation = isStopped ? 0 : phase * (isProcessing ? 1.4 : 0.18);
+      const ringSpan = Math.PI * 0.19;
       ctx.lineCap = "round";
-      ctx.beginPath();
-      ctx.arc(cx, cy, orbRadius * 0.86, Math.PI * 1.06, Math.PI * 1.54);
-      ctx.stroke();
-
-      if (isProcessing) {
-        ctx.strokeStyle = `rgba(${palette.accent}, 0.9)`;
-        ctx.lineWidth = isCompact ? 1.6 : 2.2;
-        ctx.lineCap = "round";
-        const arcStart = phase * 2.8;
+      ctx.lineWidth = ringWidth;
+      for (let i = 0; i < RING_ARCS.length; i++) {
+        const arc = RING_ARCS[i];
+        const ringColor = isStopped ? palette.primary : arc.color;
+        ctx.strokeStyle = `rgba(${ringColor}, ${ringAlpha})`;
         ctx.beginPath();
-        ctx.arc(cx, cy, orbRadius * 1.1, arcStart, arcStart + Math.PI * 0.7);
+        ctx.arc(
+          cx,
+          cy,
+          ringRadius,
+          arc.center - ringSpan + ringRotation,
+          arc.center + ringSpan + ringRotation
+        );
         ctx.stroke();
       }
 
@@ -3772,8 +3998,9 @@ export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOr
 ### 8.26 `desktop/src/components/StatusIndicator.tsx`
 
 ```tsx
-import { AlertCircle, AudioLines, Ear, Loader2, MicOff, Square } from "lucide-react";
+import { AlertCircle, AudioLines, Ear, Loader2, Square } from "lucide-react";
 import type { SessionStatus } from "../core/session";
+import { MicOffFilled } from "./FilledIcons";
 
 interface StatusIndicatorProps {
   status: SessionStatus;
@@ -3783,14 +4010,14 @@ interface StatusIndicatorProps {
 }
 
 const STATUS_META: Record<SessionStatus, { colorClass: string; textClass: string }> = {
-  Stopped: { colorClass: "text-[#8492AF]", textClass: "text-[#A8B4CC]" },
-  Starting: { colorClass: "text-[#B28CE6]", textClass: "text-[#DFD0FA]" },
-  Ready: { colorClass: "text-[#8AB4F8]", textClass: "text-[#DCE6F7]" },
-  Listening: { colorClass: "text-[#7CACF8]", textClass: "text-[#ECF1FB]" },
-  "Hearing you": { colorClass: "text-[#8AB4F8]", textClass: "text-[#E8F0FE]" },
-  Thinking: { colorClass: "text-[#C49CF7]", textClass: "text-[#EFE6FC]" },
-  Speaking: { colorClass: "text-[#E49AA2]", textClass: "text-[#FDECEF]" },
-  Error: { colorClass: "text-[#F26D7D]", textClass: "text-[#FFC2C9]" },
+  Stopped: { colorClass: "text-ink-3", textClass: "text-ink" },
+  Starting: { colorClass: "text-accent-2", textClass: "text-ink" },
+  Ready: { colorClass: "text-accent-1", textClass: "text-ink" },
+  Listening: { colorClass: "text-accent-1", textClass: "text-ink" },
+  "Hearing you": { colorClass: "text-accent-1", textClass: "text-ink" },
+  Thinking: { colorClass: "text-accent-3", textClass: "text-ink" },
+  Speaking: { colorClass: "text-accent-2", textClass: "text-ink" },
+  Error: { colorClass: "text-danger", textClass: "text-danger-text" },
 };
 
 function IndicatorGlyph({ status, muted }: { status: SessionStatus; muted: boolean }) {
@@ -3801,7 +4028,7 @@ function IndicatorGlyph({ status, muted }: { status: SessionStatus; muted: boole
     return <Loader2 className="w-3.5 h-3.5 shrink-0 animate-siva-spin" aria-hidden="true" />;
   }
   if (muted && status !== "Stopped") {
-    return <MicOff className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />;
+    return <MicOffFilled className="w-3.5 h-3.5 shrink-0" />;
   }
   if (status === "Thinking") {
     return (
@@ -3841,7 +4068,7 @@ export function StatusIndicator({
 }: StatusIndicatorProps) {
   const meta = STATUS_META[status];
   const effectiveColor =
-    muted && status !== "Stopped" && status !== "Error" ? "text-[#F5B041]" : meta.colorClass;
+    muted && status !== "Stopped" && status !== "Error" ? "text-signal" : meta.colorClass;
 
   return (
     <div
@@ -3856,7 +4083,7 @@ export function StatusIndicator({
     >
       <div
         className={`flex items-center gap-1.5 ${
-          inline ? "truncate" : "justify-center text-[14px] font-medium"
+          inline ? "whitespace-nowrap" : "justify-center text-[14px] font-medium"
         }`}
       >
         <span className={`flex items-center justify-center shrink-0 ${effectiveColor}`}>
@@ -3865,16 +4092,16 @@ export function StatusIndicator({
         <span className={meta.textClass}>{status}</span>
         {muted && (
           <>
-            <span className="text-[#56637E]" aria-hidden="true">
+            <span className="text-ink-4" aria-hidden="true">
               ·
             </span>
-            <span className="text-[#F5B041]">Muted</span>
+            <span className="text-ink">Muted</span>
           </>
         )}
       </div>
 
       {!inline && status === "Error" && errorMessage && (
-        <p className="text-[12px] leading-snug text-[#FFC2C9] max-w-[290px]">{errorMessage}</p>
+        <p className="text-[12px] leading-snug text-danger-text max-w-[290px]">{errorMessage}</p>
       )}
     </div>
   );
@@ -3917,10 +4144,10 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
     <section
       id="siva-transcript-region"
       aria-label="Conversation transcript"
-      className="flex flex-col min-h-0 flex-1 border-t border-white/[0.08]"
+      className="flex flex-col min-h-0 flex-1 border-t border-line/8"
     >
       <div className="flex items-center justify-between gap-2 pl-4 pr-2.5 pt-2 pb-1.5">
-        <span className="text-[11px] font-medium tracking-[0.02em] text-[#8492AF] select-none">
+        <span className="text-[11px] font-medium tracking-[0.02em] text-ink-2 select-none">
           Conversation
         </span>
         <button
@@ -3929,7 +4156,7 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
           disabled={!isSessionActive && transcripts.length === 0}
           aria-label="Clear transcript"
           title="Clear transcript without stopping"
-          className="no-drag h-6 px-2 rounded-md inline-flex items-center gap-1 text-[11px] font-medium text-[#9AA8C5] hover:text-[#F4F6FC] hover:bg-white/[0.08] disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-[#9AA8C5] disabled:cursor-not-allowed transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] whitespace-nowrap cursor-pointer"
+          className="no-drag h-6 px-2 rounded-md inline-flex items-center gap-1 bg-btn-neutral hover:bg-btn-hover text-[11px] font-medium text-ink hover:text-ink-strong disabled:opacity-35 disabled:hover:bg-btn-neutral disabled:hover:text-ink disabled:cursor-not-allowed transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 whitespace-nowrap cursor-pointer"
         >
           <Trash2 className="w-3 h-3" aria-hidden="true" />
           <span>Clear</span>
@@ -3945,18 +4172,18 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
       >
         {transcripts.length === 0 ? (
           <div className="h-full min-h-[128px] flex flex-col items-center justify-center text-center px-3">
-            <AudioWaveform className="w-4 h-4 text-[#7CACF8]/55 mb-2" aria-hidden="true" />
-            <p className="text-[13px] font-medium text-[#C5D0E6]">
+            <AudioWaveform className="w-4 h-4 text-accent-2/55 mb-2" aria-hidden="true" />
+            <p className="text-[13px] font-medium text-ink-2">
               {isSessionActive ? "Listening for speech…" : "No transcript yet"}
             </p>
-            <p className="mt-0.5 text-[12px] text-[#8492AF]">
+            <p className="mt-0.5 text-[12px] text-ink-3">
               {isSessionActive
                 ? "Speech appears here in real time."
                 : "Press Live or Ctrl+Shift+Space."}
             </p>
           </div>
         ) : (
-          <div className="flex flex-col divide-y divide-white/[0.07]">
+          <div className="flex flex-col divide-y divide-line/7">
             {transcripts.map((entry) => {
               const isUser = entry.role === "user";
 
@@ -3971,7 +4198,7 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
                   <div className="flex items-center flex-wrap gap-x-1.5 text-[11px] mb-1">
                     <span
                       className={`font-semibold tracking-[0.01em] ${
-                        isUser ? "text-[#E8EEFA]" : "gemini-text-gradient"
+                        isUser ? "text-ink-strong" : "gemini-text-gradient"
                       }`}
                     >
                       {isUser ? "You" : "SIVA"}
@@ -3979,10 +4206,10 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
 
                     {isUser && entry.language && (
                       <>
-                        <span className="text-[#56637E]" aria-hidden="true">
+                        <span className="text-ink-4" aria-hidden="true">
                           ·
                         </span>
-                        <span className="font-mono text-[10.5px] text-[#9AA8C5]">
+                        <span className="font-mono text-[10.5px] text-ink-2">
                           {entry.language}
                         </span>
                       </>
@@ -3990,10 +4217,10 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
 
                     {!entry.isFinal && (
                       <>
-                        <span className="text-[#56637E]" aria-hidden="true">
+                        <span className="text-ink-4" aria-hidden="true">
                           ·
                         </span>
-                        <span className="text-[#8AB4F8]">
+                        <span className="text-accent-2">
                           {isUser ? "Interim" : "Streaming"}
                         </span>
                       </>
@@ -4001,23 +4228,23 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
 
                     {entry.interrupted && (
                       <>
-                        <span className="text-[#56637E]" aria-hidden="true">
+                        <span className="text-ink-4" aria-hidden="true">
                           ·
                         </span>
-                        <span className="text-[#F5B041]">Interrupted</span>
+                        <span className="text-signal">Interrupted</span>
                       </>
                     )}
                   </div>
 
                   <p
                     className={`text-[13.5px] leading-[1.54] whitespace-pre-wrap break-words ${
-                      entry.isFinal ? "text-[#F4F6FC]" : "text-[#CDD6EA]"
+                      entry.isFinal ? "text-ink" : "text-ink-2"
                     }`}
                   >
                     {entry.text}
                     {!entry.isFinal && (
                       <span
-                        className="inline-block w-[2px] h-[0.95em] ml-1 align-[-0.1em] rounded-full bg-gradient-to-b from-[#7CACF8] to-[#9B72CB] animate-siva-breathe"
+                        className="inline-block w-[2px] h-[0.95em] ml-1 align-[-0.1em] rounded-full bg-gradient-to-b from-accent-2 to-accent-3 animate-siva-breathe"
                         aria-hidden="true"
                       />
                     )}
@@ -4045,75 +4272,60 @@ interface SivaIconProps {
 }
 
 const SIZE_MAP = {
-  sm: "w-5 h-5 rounded-[6px]",
-  md: "w-7 h-7 rounded-[8px]",
-  lg: "w-12 h-12 rounded-[14px]",
+  sm: "w-5 h-5",
+  md: "w-7 h-7",
+  lg: "w-12 h-12",
 } as const;
 
 export function SivaIcon({ size = "sm", className = "" }: SivaIconProps) {
   const uid = useId().replace(/:/g, "");
-  const bgId = `siva-bg-${uid}`;
-  const gradId = `siva-grad-${uid}`;
+  const greenId = `siva-green-${uid}`;
+  const yellowId = `siva-yellow-${uid}`;
+  const redId = `siva-red-${uid}`;
+  const blueId = `siva-blue-${uid}`;
 
   return (
     <span
-      className={`relative inline-flex items-center justify-center overflow-hidden shrink-0 shadow-[0_2px_10px_-2px_rgba(0,0,0,0.55)] ${SIZE_MAP[size]} ${className}`}
+      className={`relative inline-flex items-center justify-center overflow-hidden shrink-0 ${SIZE_MAP[size]} ${className}`}
     >
       <svg viewBox="0 0 64 64" fill="none" className="w-full h-full" aria-hidden="true">
         <defs>
-          <linearGradient id={bgId} x1="0" y1="0" x2="64" y2="64" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#0E1325" />
-            <stop offset="100%" stopColor="#090B14" />
+          <linearGradient id={greenId} x1="18" y1="18" x2="46" y2="32" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#1E8E3E" />
+            <stop offset="100%" stopColor="#34A853" />
           </linearGradient>
-          <linearGradient id={gradId} x1="10" y1="14" x2="54" y2="50" gradientUnits="userSpaceOnUse">
-            <stop offset="0%" stopColor="#4285F4" />
-            <stop offset="52%" stopColor="#9B72CB" />
-            <stop offset="100%" stopColor="#D96570" />
+          <linearGradient id={yellowId} x1="18" y1="18" x2="46" y2="32" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#F9AB00" />
+            <stop offset="100%" stopColor="#FBBC04" />
+          </linearGradient>
+          <linearGradient id={redId} x1="18" y1="18" x2="46" y2="32" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#C5221F" />
+            <stop offset="100%" stopColor="#EA4335" />
+          </linearGradient>
+          <linearGradient id={blueId} x1="18" y1="18" x2="46" y2="32" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stopColor="#1A73E8" />
+            <stop offset="100%" stopColor="#4285F4" />
           </linearGradient>
         </defs>
-        <rect width="64" height="64" rx="16" fill={`url(#${bgId})`} />
-        <rect
-          x="0.75"
-          y="0.75"
-          width="62.5"
-          height="62.5"
-          rx="15.25"
-          stroke="white"
-          strokeOpacity="0.14"
-          strokeWidth="1.5"
+        <path
+          d="M18 18 A14 14 0 0 1 46 18 L46 32 A14 14 0 0 1 32 18 Z"
+          fill={`url(#${greenId})`}
+          transform="rotate(0 32 32)"
         />
         <path
-          d="M32 10L37.6 26.4L54 32L37.6 37.6L32 54L26.4 37.6L10 32L26.4 26.4L32 10Z"
-          fill={`url(#${gradId})`}
-          fillOpacity="0.88"
+          d="M18 18 A14 14 0 0 1 46 18 L46 32 A14 14 0 0 1 32 18 Z"
+          fill={`url(#${yellowId})`}
+          transform="rotate(90 32 32)"
         />
         <path
-          d="M21.5 18.5C19.2 22.8 18 27.3 18 32C18 36.7 19.2 41.2 21.5 45.5"
-          stroke="#E8F0FE"
-          strokeOpacity="0.78"
-          strokeWidth="2.4"
-          strokeLinecap="round"
+          d="M18 18 A14 14 0 0 1 46 18 L46 32 A14 14 0 0 1 32 18 Z"
+          fill={`url(#${redId})`}
+          transform="rotate(180 32 32)"
         />
         <path
-          d="M42.5 18.5C44.8 22.8 46 27.3 46 32C46 36.7 44.8 41.2 42.5 45.5"
-          stroke="#FDECEF"
-          strokeOpacity="0.78"
-          strokeWidth="2.4"
-          strokeLinecap="round"
-        />
-        <path
-          d="M15.5 23C14 25.8 13.2 28.9 13.2 32C13.2 35.1 14 38.2 15.5 41"
-          stroke="#8AB4F8"
-          strokeOpacity="0.6"
-          strokeWidth="2"
-          strokeLinecap="round"
-        />
-        <path
-          d="M48.5 23C50 25.8 50.8 28.9 50.8 32C50.8 35.1 50 38.2 48.5 41"
-          stroke="#E49AA2"
-          strokeOpacity="0.6"
-          strokeWidth="2"
-          strokeLinecap="round"
+          d="M18 18 A14 14 0 0 1 46 18 L46 32 A14 14 0 0 1 32 18 Z"
+          fill={`url(#${blueId})`}
+          transform="rotate(270 32 32)"
         />
       </svg>
     </span>
@@ -4129,6 +4341,7 @@ The app icon SVG lives at `desktop/src/assets/images/siva-icon.svg` (from the re
 import { useState } from "react";
 import { ChevronDown, RefreshCw } from "lucide-react";
 import type { TalkMode } from "../core/session";
+import { THEME_OPTIONS, type ThemeId } from "../core/theme";
 
 interface SettingsPanelProps {
   mics: MediaDeviceInfo[];
@@ -4141,6 +4354,9 @@ interface SettingsPanelProps {
   onRefreshDevices: () => Promise<void>;
   talkMode: TalkMode;
   onSelectTalkMode: (mode: TalkMode) => void;
+  theme: ThemeId;
+  onSelectTheme: (theme: ThemeId) => void;
+  shortcutLabel: string;
 }
 
 export function SettingsPanel({
@@ -4154,6 +4370,9 @@ export function SettingsPanel({
   onRefreshDevices,
   talkMode,
   onSelectTalkMode,
+  theme,
+  onSelectTheme,
+  shortcutLabel,
 }: SettingsPanelProps) {
   const [refreshing, setRefreshing] = useState(false);
   const hasSelectedMic = mics.some((mic) => mic.deviceId === micId);
@@ -4179,13 +4398,13 @@ export function SettingsPanel({
     <section
       id="siva-settings-region"
       aria-label="Voice settings"
-      className="no-drag border-t border-white/[0.08] px-4 pt-2.5 pb-3 flex flex-col gap-2"
+      className="no-drag border-t border-line/8 px-4 pt-2.5 pb-3 flex flex-col gap-2"
     >
       <div className="flex flex-col gap-1">
         <div className="flex items-center justify-between gap-2">
           <label
             htmlFor="siva-mic-select"
-            className="text-[11px] font-medium tracking-[0.02em] text-[#8492AF] select-none"
+            className="text-[11px] font-medium tracking-[0.02em] text-ink-2 select-none"
           >
             Microphone
           </label>
@@ -4195,7 +4414,7 @@ export function SettingsPanel({
             disabled={refreshing}
             aria-label="Refresh audio devices"
             title="Refresh audio devices"
-            className="w-6 h-6 rounded-md inline-flex items-center justify-center text-[#9AA8C5] hover:text-[#F4F6FC] hover:bg-white/[0.08] disabled:opacity-50 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] cursor-pointer disabled:cursor-wait"
+            className="w-6 h-6 rounded-md inline-flex items-center justify-center bg-btn-neutral hover:bg-btn-hover text-ink hover:text-ink-strong disabled:opacity-50 transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 cursor-pointer disabled:cursor-wait"
           >
             <RefreshCw
               className={`w-3 h-3 ${refreshing ? "animate-siva-spin" : ""}`}
@@ -4212,7 +4431,7 @@ export function SettingsPanel({
               const value = event.target.value;
               if (value !== "__unavailable__") onSelectMic(value);
             }}
-            className="w-full h-8 appearance-none rounded-lg border border-white/[0.11] bg-white/[0.05] hover:bg-white/[0.08] pl-2.5 pr-8 text-[12px] text-[#E8EEFA] [color-scheme:dark] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] cursor-pointer"
+            className="w-full h-8 appearance-none rounded-lg bg-btn-neutral hover:bg-btn-hover pl-2.5 pr-8 text-[12px] text-ink-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 cursor-pointer"
           >
             <option value="">System default</option>
             {mics.map((mic, index) => (
@@ -4225,7 +4444,7 @@ export function SettingsPanel({
             )}
           </select>
           <ChevronDown
-            className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#8492AF]"
+            className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-ink-3"
             aria-hidden="true"
           />
         </div>
@@ -4234,7 +4453,7 @@ export function SettingsPanel({
       <div className="flex flex-col gap-1">
         <label
           htmlFor="siva-speaker-select"
-          className="text-[11px] font-medium tracking-[0.02em] text-[#8492AF] select-none"
+          className="text-[11px] font-medium tracking-[0.02em] text-ink-3 select-none"
         >
           Speaker
         </label>
@@ -4252,7 +4471,7 @@ export function SettingsPanel({
                 ? undefined
                 : "Output selection is not supported on this device"
             }
-            className="w-full h-8 appearance-none rounded-lg border border-white/[0.11] bg-white/[0.05] hover:bg-white/[0.08] disabled:hover:bg-white/[0.05] pl-2.5 pr-8 text-[12px] text-[#E8EEFA] [color-scheme:dark] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+            className="w-full h-8 appearance-none rounded-lg bg-btn-neutral hover:bg-btn-hover disabled:hover:bg-btn-neutral pl-2.5 pr-8 text-[12px] text-ink-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
           >
             <option value="">System default</option>
             {speakerSelectionSupported &&
@@ -4266,12 +4485,12 @@ export function SettingsPanel({
             )}
           </select>
           <ChevronDown
-            className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#8492AF]"
+            className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-ink-3"
             aria-hidden="true"
           />
         </div>
         {!speakerSelectionSupported && (
-          <p className="text-[10.5px] leading-snug text-[#8492AF]/80">
+          <p className="text-[10.5px] leading-snug text-ink-2">
             Output selection is not supported on this device.
           </p>
         )}
@@ -4280,7 +4499,7 @@ export function SettingsPanel({
       <div className="flex flex-col gap-1">
         <label
           htmlFor="siva-talk-mode-select"
-          className="text-[11px] font-medium tracking-[0.02em] text-[#8492AF] select-none"
+          className="text-[11px] font-medium tracking-[0.02em] text-ink-3 select-none"
         >
           Talk mode
         </label>
@@ -4289,21 +4508,254 @@ export function SettingsPanel({
             id="siva-talk-mode-select"
             value={talkMode}
             onChange={(event) => onSelectTalkMode(event.target.value as TalkMode)}
-            className="w-full h-8 appearance-none rounded-lg border border-white/[0.11] bg-white/[0.05] hover:bg-white/[0.08] pl-2.5 pr-8 text-[12px] text-[#E8EEFA] [color-scheme:dark] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#7CACF8] cursor-pointer"
+            className="w-full h-8 appearance-none rounded-lg bg-btn-neutral hover:bg-btn-hover pl-2.5 pr-8 text-[12px] text-ink-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 cursor-pointer"
           >
             <option value="ptt">Hold to talk</option>
             <option value="handsfree">Hands-free</option>
           </select>
           <ChevronDown
-            className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[#8492AF]"
+            className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-ink-3"
             aria-hidden="true"
           />
         </div>
-        <p className="text-[10.5px] leading-snug text-[#8492AF]/80">
+        <p className="text-[10.5px] leading-snug text-ink-2">
           Talk mode changes apply next session.
         </p>
       </div>
+
+      <div className="flex flex-col gap-1">
+        <label
+          htmlFor="siva-theme-select"
+          className="text-[11px] font-medium tracking-[0.02em] text-ink-3 select-none"
+        >
+          Theme
+        </label>
+        <div className="relative">
+          <select
+            id="siva-theme-select"
+            value={theme}
+            onChange={(event) => onSelectTheme(event.target.value as ThemeId)}
+            className="w-full h-8 appearance-none rounded-lg bg-btn-neutral hover:bg-btn-hover pl-2.5 pr-8 text-[12px] text-ink-strong focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 cursor-pointer"
+          >
+            {THEME_OPTIONS.map((option) => (
+              <option key={option.id} value={option.id}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+          <ChevronDown
+            className="pointer-events-none absolute right-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-ink-3"
+            aria-hidden="true"
+          />
+        </div>
+      </div>
+
+      <p className="text-[10.5px] leading-snug text-ink-2">
+        Shortcut:{" "}
+        <span className="font-mono text-[10px] text-ink">{shortcutLabel}</span>
+      </p>
     </section>
+  );
+}
+```
+
+### 8.30 `desktop/src/core/theme.ts`
+
+```ts
+export type ThemeId = "system" | "light" | "dark";
+export type ResolvedTheme = "light" | "dark";
+
+export interface ThemeOption {
+  id: ThemeId;
+  label: string;
+}
+
+export const THEME_STORAGE_KEY = "siva.theme";
+
+export const THEME_OPTIONS: ThemeOption[] = [
+  { id: "system", label: "System" },
+  { id: "light", label: "Light" },
+  { id: "dark", label: "Dark" },
+];
+
+export function readSavedTheme(): ThemeId {
+  try {
+    const value = window.localStorage.getItem(THEME_STORAGE_KEY);
+    return THEME_OPTIONS.some((option) => option.id === value) ? (value as ThemeId) : "system";
+  } catch {
+    return "system";
+  }
+}
+
+export function saveTheme(id: ThemeId): void {
+  try {
+    window.localStorage.setItem(THEME_STORAGE_KEY, id);
+  } catch {}
+}
+
+export function resolveTheme(id: ThemeId): ResolvedTheme {
+  if (id !== "system") return id;
+  try {
+    return window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  } catch {
+    return "dark";
+  }
+}
+
+export function applyTheme(id: ThemeId): ResolvedTheme {
+  const resolved = resolveTheme(id);
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = resolved;
+    document.documentElement.dataset.themePreference = id;
+  }
+  return resolved;
+}
+
+export function watchSystemTheme(onChange: () => void): () => void {
+  try {
+    const media = window.matchMedia("(prefers-color-scheme: dark)");
+    media.addEventListener("change", onChange);
+    return () => media.removeEventListener("change", onChange);
+  } catch {
+    return () => {};
+  }
+}
+```
+
+### 8.31 `desktop/src/components/FilledIcons.tsx`
+
+```tsx
+import { useId } from "react";
+
+interface IconProps {
+  className?: string;
+}
+
+export function MicFilled({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <rect x="9" y="2" width="6" height="12" rx="3" fill="currentColor" />
+      <path
+        d="M5 11a7 7 0 0 0 14 0"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+      />
+      <path
+        d="M12 18v3M8.5 21h7"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+export function MicOffFilled({ className }: IconProps) {
+  const uid = useId().replace(/:/g, "");
+  const maskId = `mic-off-mask-${uid}`;
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <defs>
+        <mask id={maskId}>
+          <rect width="24" height="24" fill="white" />
+          <line
+            x1="2.5"
+            y1="2.5"
+            x2="21.5"
+            y2="21.5"
+            stroke="black"
+            strokeWidth="4.4"
+            strokeLinecap="round"
+          />
+          <line
+            x1="2.5"
+            y1="2.5"
+            x2="21.5"
+            y2="21.5"
+            stroke="white"
+            strokeWidth="2.2"
+            strokeLinecap="round"
+          />
+        </mask>
+      </defs>
+      <g mask={`url(#${maskId})`}>
+        <rect x="9" y="2" width="6" height="12" rx="3" fill="currentColor" />
+        <path
+          d="M5 11a7 7 0 0 0 14 0"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+        />
+        <path
+          d="M12 18v3M8.5 21h7"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+        />
+        <line
+          x1="2.5"
+          y1="2.5"
+          x2="21.5"
+          y2="21.5"
+          stroke="currentColor"
+          strokeWidth="2.2"
+          strokeLinecap="round"
+        />
+      </g>
+    </svg>
+  );
+}
+
+export function MonitorFilled({ className }: IconProps) {
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <rect x="2" y="3" width="20" height="14" rx="2" fill="currentColor" />
+      <path
+        d="M8 21h8M12 17v4"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="2"
+        strokeLinecap="round"
+      />
+    </svg>
+  );
+}
+
+export function MonitorOffFilled({ className }: IconProps) {
+  const uid = useId().replace(/:/g, "");
+  const maskId = `monitor-off-mask-${uid}`;
+  return (
+    <svg viewBox="0 0 24 24" className={className} aria-hidden="true">
+      <defs>
+        <mask id={maskId}>
+          <rect width="24" height="24" fill="white" />
+          <line
+            x1="2.5"
+            y1="2.5"
+            x2="21.5"
+            y2="21.5"
+            stroke="black"
+            strokeWidth="3.2"
+            strokeLinecap="round"
+          />
+        </mask>
+      </defs>
+      <g mask={`url(#${maskId})`}>
+        <rect x="2" y="3" width="20" height="14" rx="2" fill="currentColor" />
+        <path
+          d="M8 21h8M12 17v4"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth="2"
+          strokeLinecap="round"
+        />
+      </g>
+    </svg>
   );
 }
 ```
@@ -4317,7 +4769,7 @@ export function SettingsPanel({
 
 ### M2: Desktop app (`npm run tauri dev`)
 - [ ] Small window at the bottom right, plus a tray icon.
-- [ ] The transparent rounded glass card shows the compact header and control row; Transcript opens/closes the drawer and the window resizes to fit while keeping its bottom edge fixed; dragging moves the window.
+- [ ] The transparent rounded glass card shows the compact header and control row; Transcript opens/closes the drawer and the window resizes to fit while keeping its top edge fixed; dragging moves the window.
 - [ ] No key prompt is shown to the user; SIVA's own key from `.env` is used.
 - [ ] **Live** reaches "Listening" (allow the microphone).
 - [ ] "What is on my screen?" gets a correct spoken answer; a reply that needs the screen uses `[SCREEN]` and is answered only after the screenshot.

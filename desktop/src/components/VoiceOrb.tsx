@@ -12,9 +12,25 @@ interface Palette {
   primary: string;
   secondary: string;
   accent: string;
+  quaternary: string;
   core: string;
   ringAlpha: number;
 }
+
+const ORB_COLORS = {
+  primary: "66, 133, 244",
+  secondary: "52, 168, 83",
+  accent: "251, 188, 4",
+  quaternary: "234, 67, 53",
+  core: "5, 5, 7",
+};
+
+const RING_ARCS = [
+  { color: "66, 133, 244", center: Math.PI * 1.25 },
+  { color: "234, 67, 53", center: Math.PI * 1.75 },
+  { color: "251, 188, 4", center: Math.PI * 0.25 },
+  { color: "52, 168, 83", center: Math.PI * 0.75 },
+];
 
 function getPalette(status: SessionStatus, muted: boolean): Palette {
   if (status === "Error") {
@@ -22,6 +38,7 @@ function getPalette(status: SessionStatus, muted: boolean): Palette {
       primary: "242, 109, 125",
       secondary: "255, 165, 174",
       accent: "255, 200, 205",
+      quaternary: "255, 230, 235",
       core: "30, 8, 14",
       ringAlpha: 0.76,
     };
@@ -31,6 +48,7 @@ function getPalette(status: SessionStatus, muted: boolean): Palette {
       primary: "245, 176, 65",
       secondary: "253, 210, 120",
       accent: "255, 230, 170",
+      quaternary: "255, 245, 210",
       core: "24, 16, 6",
       ringAlpha: 0.54,
     };
@@ -39,52 +57,58 @@ function getPalette(status: SessionStatus, muted: boolean): Palette {
     case "Starting":
     case "Thinking":
       return {
-        primary: "155, 114, 203",
-        secondary: "124, 172, 248",
-        accent: "180, 160, 255",
-        core: "14, 12, 34",
+        primary: ORB_COLORS.secondary,
+        secondary: ORB_COLORS.primary,
+        accent: ORB_COLORS.accent,
+        quaternary: ORB_COLORS.quaternary,
+        core: ORB_COLORS.core,
         ringAlpha: 0.76,
       };
     case "Hearing you":
       return {
-        primary: "66, 133, 244",
-        secondary: "155, 114, 203",
-        accent: "124, 220, 255",
-        core: "8, 16, 36",
+        primary: ORB_COLORS.primary,
+        secondary: ORB_COLORS.secondary,
+        accent: ORB_COLORS.accent,
+        quaternary: ORB_COLORS.quaternary,
+        core: ORB_COLORS.core,
         ringAlpha: 0.9,
       };
     case "Speaking":
       return {
-        primary: "124, 172, 248",
-        secondary: "190, 120, 220",
-        accent: "140, 215, 255",
-        core: "14, 10, 34",
+        primary: ORB_COLORS.secondary,
+        secondary: ORB_COLORS.accent,
+        accent: ORB_COLORS.primary,
+        quaternary: ORB_COLORS.quaternary,
+        core: ORB_COLORS.core,
         ringAlpha: 0.92,
       };
     case "Ready":
       return {
-        primary: "66, 133, 244",
-        secondary: "155, 114, 203",
-        accent: "124, 220, 255",
-        core: "8, 16, 36",
+        primary: ORB_COLORS.primary,
+        secondary: ORB_COLORS.secondary,
+        accent: ORB_COLORS.accent,
+        quaternary: ORB_COLORS.quaternary,
+        core: ORB_COLORS.core,
         ringAlpha: 0.5,
       };
     case "Listening":
       return {
-        primary: "66, 133, 244",
-        secondary: "155, 114, 203",
-        accent: "124, 220, 255",
-        core: "8, 16, 36",
+        primary: ORB_COLORS.primary,
+        secondary: ORB_COLORS.secondary,
+        accent: ORB_COLORS.accent,
+        quaternary: ORB_COLORS.quaternary,
+        core: ORB_COLORS.core,
         ringAlpha: 0.72,
       };
     case "Stopped":
     default:
       return {
-        primary: "120, 140, 180",
-        secondary: "90, 100, 140",
-        accent: "150, 170, 210",
-        core: "10, 14, 24",
-        ringAlpha: 0.36,
+        primary: "170, 190, 230",
+        secondary: "140, 160, 200",
+        accent: "200, 220, 250",
+        quaternary: "220, 235, 255",
+        core: "18, 24, 40",
+        ringAlpha: 0.8,
       };
   }
 }
@@ -160,7 +184,7 @@ export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOr
             ? 0.14
             : isReady
               ? 0.04
-              : 0.02;
+              : 0.06;
 
       if (prefersReducedMotion) {
         smoothLevel = baseTarget;
@@ -189,7 +213,7 @@ export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOr
               : 0.2;
       const waveSpeed = phase * (0.8 + energy * 1.1);
 
-      const auraStrength = isStopped ? 0.5 : isMuted ? 0.7 : isError ? 0.8 : 1;
+      const auraStrength = isStopped ? 0.75 : isMuted ? 0.8 : isError ? 0.85 : 1;
       const auraRadius = minDim * 0.5;
       const aura = ctx.createRadialGradient(cx, cy, orbRadius * 0.65, cx, cy, auraRadius);
       aura.addColorStop(
@@ -242,7 +266,7 @@ export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOr
 
       const waveAmplitude = orbRadius * (0.15 + smoothLevel * 0.22);
       const waveBase = cy + orbRadius * (0.12 - smoothLevel * 0.18);
-      const waveStrength = isStopped ? 0.35 : isMuted ? 0.55 : isError ? 0.7 : 1;
+      const waveStrength = isStopped ? 0.8 : isMuted ? 0.7 : isError ? 0.8 : 1;
 
       const drawWave = (
         baseOffset: number,
@@ -274,10 +298,11 @@ export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOr
         ctx.closePath();
         const grad = ctx.createLinearGradient(cx - orbRadius, cy, cx + orbRadius, cy);
         grad.addColorStop(0, `rgba(${palette.accent}, ${0.04 * alphaScale})`);
-        grad.addColorStop(0.28, `rgba(${palette.accent}, ${0.86 * alphaScale})`);
-        grad.addColorStop(0.55, `rgba(${palette.primary}, ${0.8 * alphaScale})`);
-        grad.addColorStop(0.82, `rgba(${palette.secondary}, ${0.76 * alphaScale})`);
-        grad.addColorStop(1, `rgba(${palette.secondary}, ${0.06 * alphaScale})`);
+        grad.addColorStop(0.22, `rgba(${palette.accent}, ${0.86 * alphaScale})`);
+        grad.addColorStop(0.45, `rgba(${palette.primary}, ${0.82 * alphaScale})`);
+        grad.addColorStop(0.68, `rgba(${palette.secondary}, ${0.78 * alphaScale})`);
+        grad.addColorStop(0.88, `rgba(${palette.quaternary}, ${0.72 * alphaScale})`);
+        grad.addColorStop(1, `rgba(${palette.quaternary}, ${0.06 * alphaScale})`);
         ctx.fillStyle = grad;
         if (blur > 0) {
           ctx.shadowColor = `rgba(${palette.accent}, ${0.5 * alphaScale})`;
@@ -319,26 +344,27 @@ export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOr
 
       ctx.restore();
 
-      ctx.strokeStyle = `rgba(${palette.accent}, ${palette.ringAlpha * (0.55 + smoothLevel * 0.35)})`;
-      ctx.lineWidth = isCompact ? 1.1 : 1.6;
-      ctx.beginPath();
-      ctx.arc(cx, cy, orbRadius, 0, Math.PI * 2);
-      ctx.stroke();
-
-      ctx.strokeStyle = `rgba(255, 255, 255, ${isStopped || isMuted ? 0.08 : 0.18})`;
-      ctx.lineWidth = isCompact ? 0.7 : 1;
+      const ringRadius = orbRadius * 1.16;
+      const ringWidth = isCompact ? 1.8 : 2.6;
+      const ringAlpha =
+        (isStopped ? 0.85 : isMuted ? 0.7 : isError ? 0.8 : 0.9) *
+        (0.75 + smoothLevel * 0.25);
+      const ringRotation = isStopped ? 0 : phase * (isProcessing ? 1.4 : 0.18);
+      const ringSpan = Math.PI * 0.19;
       ctx.lineCap = "round";
-      ctx.beginPath();
-      ctx.arc(cx, cy, orbRadius * 0.86, Math.PI * 1.06, Math.PI * 1.54);
-      ctx.stroke();
-
-      if (isProcessing) {
-        ctx.strokeStyle = `rgba(${palette.accent}, 0.9)`;
-        ctx.lineWidth = isCompact ? 1.6 : 2.2;
-        ctx.lineCap = "round";
-        const arcStart = phase * 2.8;
+      ctx.lineWidth = ringWidth;
+      for (let i = 0; i < RING_ARCS.length; i++) {
+        const arc = RING_ARCS[i];
+        const ringColor = isStopped ? palette.primary : arc.color;
+        ctx.strokeStyle = `rgba(${ringColor}, ${ringAlpha})`;
         ctx.beginPath();
-        ctx.arc(cx, cy, orbRadius * 1.1, arcStart, arcStart + Math.PI * 0.7);
+        ctx.arc(
+          cx,
+          cy,
+          ringRadius,
+          arc.center - ringSpan + ringRotation,
+          arc.center + ringSpan + ringRotation
+        );
         ctx.stroke();
       }
 

@@ -30,6 +30,13 @@ export async function resizeWindowHeight(height: number): Promise<void> {
   } catch {}
 }
 
+export async function minimizeToTray(): Promise<void> {
+  if (!isTauriEnvironment()) return;
+  try {
+    await invoke("minimize_to_tray");
+  } catch {}
+}
+
 export async function requestAppQuit(): Promise<boolean> {
   if (!isTauriEnvironment()) return false;
   try {
