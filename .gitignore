@@ -12,6 +12,8 @@ desktop/dist/
 
 # Rust / Tauri
 desktop/src-tauri/target/
+desktop/src-tauri/engine-dist/
+desktop/build/
 
 # Logs
 *.log

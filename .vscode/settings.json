@@ -1,0 +1,27 @@
+{
+  "python.analysis.exclude": [
+    "**/.venv",
+    "**/node_modules",
+    "**/__pycache__",
+    "**/desktop/dist",
+    "**/desktop/build",
+    "**/desktop/src-tauri/target",
+    "**/desktop/src-tauri/engine-dist"
+  ],
+  "files.watcherExclude": {
+    "**/.venv/**": true,
+    "**/node_modules/**": true,
+    "**/desktop/dist/**": true,
+    "**/desktop/build/**": true,
+    "**/desktop/src-tauri/target/**": true,
+    "**/desktop/src-tauri/engine-dist/**": true
+  },
+  "search.exclude": {
+    "**/.venv": true,
+    "**/node_modules": true,
+    "**/desktop/dist": true,
+    "**/desktop/build": true,
+    "**/desktop/src-tauri/target": true,
+    "**/desktop/src-tauri/engine-dist": true
+  }
+}
