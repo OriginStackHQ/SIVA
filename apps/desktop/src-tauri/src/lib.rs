@@ -54,7 +54,7 @@ fn env_path() -> PathBuf {
             return PathBuf::from(path);
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.env")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.env")
 }
 
 fn parse_env(text: &str) -> HashMap<String, String> {
@@ -285,8 +285,8 @@ fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
 
 fn start_engine(app: &AppHandle, token: &str, port: u16) -> std::io::Result<Child> {
     let (program, args, log_path, cwd) = if cfg!(debug_assertions) {
-        // Development layout: project/desktop/src-tauri.
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        // Development layout: project/apps/desktop/src-tauri.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let python = root.join(if cfg!(windows) {
             ".venv/Scripts/python.exe"
         } else {
@@ -353,7 +353,7 @@ pub fn run() {
             let config_path = if let Ok(path) = std::env::var("SIVA_ENV_PATH") {
                 PathBuf::from(path)
             } else if cfg!(debug_assertions) {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.env")
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.env")
             } else {
                 let dir = app.path().app_config_dir()?;
                 fs::create_dir_all(&dir)?;

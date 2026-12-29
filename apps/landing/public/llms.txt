@@ -1,0 +1,44 @@
+# SIVA
+
+> SIVA stands for Smart Intelligent Voice Assistant. It is a desktop voice guide for Windows and macOS. Ask out loud in your language and follow along, one step at a time.
+
+SIVA is a lightweight, always-on-top desktop voice companion built with Tauri, React, and a Python/Pipecat voice engine. It listens only during an active session, keeps screen capture off by default, and answers with one clear step at a time.
+
+## Key facts
+
+- Platforms: Windows 10/11 and macOS (Apple Silicon and Intel)
+- Voice: Gnani multi-language speech-to-text and text-to-speech
+- Languages: English and nine Indian languages (Hindi, Bengali, Gujarati, Kannada, Malayalam, Marathi, Punjabi, Tamil, Telugu)
+- Talk modes: Hold to talk (default) and Hands-free
+- Screen capture: Off by default; on-demand only when the AI asks and Screen is enabled
+- Privacy: No wake word, no background capture; Stop releases the microphone
+- AI: Any OpenAI-compatible endpoint
+- Price: Free download
+
+## Download
+
+- Latest release: https://github.com/OriginStackHQ/SIVA/releases/latest
+- Windows installer: https://github.com/OriginStackHQ/SIVA/releases/latest
+- macOS installer: https://github.com/OriginStackHQ/SIVA/releases/latest
+
+## Links
+
+- Website: https://siva.originstack.co
+- GitHub: https://github.com/OriginStackHQ/SIVA
+- Contact: mailto:contact@originstack.co
+
+## Features
+
+- Floating black glassmorphism bar with live transcript
+- Hold-to-talk and hands-free modes
+- Global shortcut: Ctrl+Shift+Space (Windows) / Cmd+Shift+Space (macOS)
+- One-tap mute without ending the session
+- On-demand screen context
+- Separate Settings window for General, Audio, AI & LLM, Speech, and About
+- Themes: System, Light, Dark
+
+## How it works
+
+1. Hold and talk: ask out loud in plain words.
+2. It looks only if needed: Screen starts off; SIVA looks at the main screen only when the AI asks for context.
+3. Hear it, read it: get a calm voice answer and live transcript together. SIVA never moves your mouse or clicks for you.

@@ -1,6 +1,6 @@
 # SIVA: final specification (Tauri 2 + Python)
 
-SIVA is a desktop voice assistant for Windows and macOS. In Live mode it listens continuously, guides the user by voice, can be interrupted by speaking and takes a screenshot only when the AI asks for it. Speech-to-text and text-to-speech use Gnani with multi-language support; the AI is any OpenAI-compatible endpoint. Live transcripts show both the user and the assistant. This document replaces earlier drafts and is written for a local coding LLM.
+SIVA (Smart Intelligent Voice Assistant) is a desktop voice assistant for Windows and macOS. In Live mode it listens continuously, guides the user by voice, can be interrupted by speaking and takes a screenshot only when the AI asks for it. Speech-to-text and text-to-speech use Gnani with multi-language support; the AI is any OpenAI-compatible endpoint. Live transcripts show both the user and the assistant. This document replaces earlier drafts and is written for a local coding LLM.
 
 ## 0. Rules for the coding model
 
@@ -34,7 +34,7 @@ SIVA is a desktop voice assistant for Windows and macOS. In Live mode it listens
 ## 2. Architecture
 
 ```
-Tauri 2 app (desktop/)                               Python engine (engine/), 127.0.0.1:7860
+Tauri 2 app (apps/desktop/)                               Python engine (engine/), 127.0.0.1:7860
   React + TypeScript + Tailwind (webview)
     microphone, echo cancellation, speaker <--WebRTC--> Gnani Prisma STT (multi) -> VAD/Smart Turn or PTT turns
     Live/Stop, Screen, Mute, Quit       --HTTP---->      -> AI (screen on demand) -> [SILENT] filter
@@ -46,7 +46,7 @@ Tauri 2 app (desktop/)                               Python engine (engine/), 12
 | Job | Owner | Reason |
 |---|---|---|
 | Microphone and speaker | Webview | Gives echo cancellation, needed to interrupt on speakers |
-| Speech service key | Engine (`.env`) | SIVA's own Gnani key; end users never enter one |
+| Speech service key | Rust config + Engine (`.env`) | Stored locally in `.env` or the OS app config folder; editable masked in Settings |
 | Screenshot | Python (`mss`) | No large image transfer between processes |
 | Speech, AI, voice | Python (Pipecat) | One place for all voice logic |
 | Window, tray, shortcut, process | Rust | Nothing else. No AI logic in Rust |
@@ -79,9 +79,9 @@ RTVI support comes from `PipelineWorker` (`RTVIProcessor` prepended, default obs
 | Speaking | Speaking | Reply is playing. |
 | Error | Error: ... | Show the message; Live can be pressed again. |
 
-The app uses SIVA's own Gnani key from `.env`; end users never see or enter it. If the key is missing or rejected, Live shows an error in the status line.
+The app uses SIVA's Gnani key from `.env` or the Settings window; saved keys are masked in Settings and never shared with the webview after saving. If the key is missing or rejected, Live shows an error in the status line.
 
-The window is a transparent frameless always-on-top glass card (388 px wide, height fits its content) with a compact header (SIVA icon, title, inline status, Transcript button with entry count, Settings, Quit) and a capsule control row: animated canvas voice orb, Live/Starting/Stop button, Screen on/off, and Mute/Unmute. The `Transcript` button opens a collapsible drawer with the scrollable live transcript; the window grows downward and shrinks back while keeping its top edge fixed. Drag any non-button area of the card to move it. The transcript keeps the conversation: each final user transcript (with the detected language) and each assistant reply is appended; the assistant reply streams in place; interim user frames, if a provider sends them, update the same line. Transcripts clear on Stop/start and a `[SILENT]` reply clears any empty assistant entry and returns to Listening. **Mute** calls `enableMic(false)` and shows "Muted"; the session stays connected. The transcript **Clear** button empties the transcript and resets the live AI conversation context without ending the session. A gear **Settings** button opens a compact drawer with a Microphone select (System default plus available inputs, persisted across sessions) and a refresh button; choosing an input calls `updateMic` while live and is applied on the next Live start. **Screen on/off** sends the `screen` client message; screenshots start off, and while off the AI is told it cannot see the screen. Fonts (DM Sans, Plus Jakarta Sans, JetBrains Mono) are bundled locally.
+The window is a transparent frameless always-on-top glass card (388 px wide, height fits its content) with a compact header (SIVA icon, title, inline status, Transcript button with entry count, Settings, Quit) and a capsule control row: animated canvas voice orb, Live/Starting/Stop button, Screen on/off, and Mute/Unmute. The `Transcript` button opens a collapsible drawer with the scrollable live transcript; the window grows downward and shrinks back while keeping its top edge fixed. Drag any non-button area of the card to move it. The transcript keeps the conversation: each final user transcript (with the detected language) and each assistant reply is appended; the assistant reply streams in place; interim user frames, if a provider sends them, update the same line. Transcripts clear on Stop/start and a `[SILENT]` reply clears any empty assistant entry and returns to Listening. **Mute** calls `enableMic(false)` and shows "Muted"; the session stays connected. The transcript **Clear** button empties the transcript and resets the live AI conversation context without ending the session. A gear **Settings** button opens a separate frameless glass Settings window (title `Settings`) with a sidebar for General (theme, shortcut), Audio (microphone, speaker, talk mode), AI & LLM (base URL, API key, model, connection test, screen, system prompt) and Speech (Gnani API key, STT/TTS models, voices and languages). Settings auto-save to the config `.env` with Saving/Saved/Couldn't save feedback; saved keys are masked and never returned to the webview. On first run, if required settings are missing, the main bar shows **Setup needed** and Settings opens automatically; an existing `.env` counts as configured. Hold-to-talk is the default talk mode; Hands-free is selectable in Settings. The window can be minimized to the tray, and Quit kills the engine. Themes and audio changes are synced between windows. **Screen on/off** sends the `screen` client message; screenshots start off, and while off the AI is told it cannot see the screen. Fonts (DM Sans, Plus Jakarta Sans, JetBrains Mono) are bundled locally.
 
 Interruption: speech detected -> playback stops -> pending AI and voice output is cancelled -> new speech is transcribed. An interrupted partial assistant caption stays in the list as final; the next assistant reply appends a new line.
 
@@ -94,11 +94,21 @@ The Rust shell makes a random token on each start and passes it to the engine as
 | Interface | Purpose |
 |---|---|
 | Tauri command `engine_info` -> `{url, token}` | Frontend learns how to reach the engine |
-| Tauri command `quit` | Close the app |
+| Tauri command `quit` | Close the app and stop the engine |
+| Tauri command `minimize_to_tray` | Hide the main window to the tray |
 | Tauri command `set_window_height` | Resize the frameless window to the measured card height while keeping its top edge fixed |
+| Tauri command `open_settings` (async) | Open or focus the separate Settings window (`settings.html`) |
+| Tauri command `get_settings` -> `SettingsView` | Read masked settings, `configured` state and config path |
+| Tauri command `update_setting` `{key, value}` -> `SettingsView` | Validate and save one setting to the config `.env` |
 | Tauri event `toggle-live` | Sent by the tray and Ctrl/Cmd+Shift+Space |
+| Tauri events `shortcut-down` / `shortcut-up` | Hold-to-talk press/release from the global shortcut |
+| Tauri events `siva-settings-changed`, `siva-theme-changed`, `siva-audio-changed` | Sync settings, theme and audio state between the main and Settings windows |
 | `GET /health` | Engine is up |
 | `POST` / `PATCH /api/offer` | WebRTC setup; returns 400 when the speech service is not configured |
+| `GET /api/gnani-catalog` | Gnani STT/TTS models, voices and languages from the SDK constants |
+| `GET /api/llm-models` | Models fetched from `{LLM_BASE_URL}/models` using the saved config |
+| `POST /api/test-llm` | Test the configured OpenAI-compatible endpoint |
+| `POST /api/test-tts` | Synthesize a short sample with the selected Gnani voice |
 | client message `screen` `{"on": bool}` | Screenshots on or off |
 | client message `clear` `{}` | Clears the live transcript and AI conversation context without stopping |
 | RTVI server message `{"type":"transcript","role":"user","text":...,"final":bool,"language":...}` | Live user caption with detected language; appended to the transcript list (Gnani sends final transcripts) |
@@ -115,11 +125,15 @@ project/
   .env                (copy of .env.example)
   SIVA_SPEC.md
   README.md
+  package.json        npm workspaces + Turborepo
+  turbo.json
   engine/             server.py  processors.py  requirements.txt
-  desktop/            package.json  vite.config.ts  tsconfig.json  index.html
-    src/              main.tsx  App.tsx  useVoice.ts  engine.ts  index.css
+  apps/
+    desktop/          Tauri 2 app: package.json  vite.config.ts  tsconfig.json  index.html
+      src/            main.tsx  App.tsx  useVoice.ts  engine.ts  index.css
                       core/  components/  lib/  assets/images/
-    src-tauri/        Cargo.toml  build.rs  tauri.conf.json  Info.plist  capabilities/  src/  icons/
+      src-tauri/      Cargo.toml  build.rs  tauri.conf.json  Info.plist  capabilities/  src/  icons/
+    landing/          Next.js + React marketing site
   .venv/
 ```
 
@@ -128,24 +142,27 @@ Windows (macOS: use `python3` and `.venv/bin/pip`):
 python -m venv .venv
 .venv\Scripts\pip install -r engine\requirements.txt
 copy .env.example .env
-cd desktop
 npm install
-npm run tauri dev
+npm run dev:desktop
 ```
 
-Set `GNANI_API_KEY` in `.env` to SIVA's Gnani key and set `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` for your OpenAI-compatible endpoint. End users do not enter a key. Restart the engine after changing `.env`.
+Set `GNANI_API_KEY` in `.env` to SIVA's Gnani key and set `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` for your OpenAI-compatible endpoint, or enter them in the Settings window after launch. Restart the engine after changing `.env` manually.
 
-Icons are in the project zip. To make your own: `npm run tauri icon path/to/1024.png`.
+Run the landing page with `npm run dev:landing` (port 3000). `npm run dev` runs both Vite dev servers through Turborepo without launching the Tauri shell. `npm run build`, `npm run lint` and `npm run typecheck` run across workspaces.
+
+Icons are in the project zip. To make your own: `cd apps/desktop` then `npm run tauri icon path/to/1024.png`.
 
 The first run compiles Rust, and Pipecat downloads its local VAD/turn-detector models from Hugging Face on first use, so it takes a long time.
+
+Standalone installers: `npm run build:engine` creates `apps/desktop/src-tauri/engine-dist/siva-engine/` with PyInstaller, then `npm run dist` builds the Tauri installers under `apps/desktop/src-tauri/target/release/bundle/` (`nsis`/`msi` on Windows, `dmg`/`macos` on macOS). Installed builds store settings in the OS app config folder (`%APPDATA%\com.siva.voice\.env` on Windows, `~/Library/Application Support/com.siva.voice/.env` on macOS) and run the bundled engine from the resource directory. `.github/workflows/release.yml` builds Windows x64, macOS x64 and macOS arm64 on manual dispatch or `v*` tags; tag builds also publish a GitHub Release with the installers, which the landing page links to by default (`VITE_WINDOWS_DOWNLOAD_URL` / `VITE_MAC_DOWNLOAD_URL` override the links).
 
 ## 6. Models
 
 | Part | Default | Change with | Notes |
 |---|---|---|---|
 | AI | `claude-local` at `http://localhost:4000` | `LLM_*` | Any OpenAI-compatible endpoint. Must accept images for on-demand screenshots, or set `SCREEN=off`. |
-| Speech to text | Gnani Prisma `prisma-v3.0` | `STT_PROVIDER`, `STT_MODEL`, `STT_LANGUAGE` | Auto-detects the spoken language (no forced hint). `STT_LANGUAGE=multi` or `auto` (default) uses `indic-auto`; one code (`hi`/`hi-IN`) fixes the language; comma-separated codes (`hi,mr,en`, up to four) are `indic-auto` candidates. Auto-detect needs `prisma-v3.0`; `prisma-v2.5` works for a single fixed language. WebSocket streaming sends final transcripts only. |
-| Text to speech | Gnani Timbre `timbre-v3.0` (default voice `Avinash`; `timbre-v2.5` default `Pranav`) | `TTS_PROVIDER`, `TTS_MODEL`, `TTS_VOICE`, `TTS_LANGUAGE` | Every Timbre voice speaks all ten supported languages (`bn-IN`, `en-IN`, `gu-IN`, `hi-IN`, `kn-IN`, `ml-IN`, `mr-IN`, `pa-IN`, `ta-IN`, `te-IN`). `TTS_LANGUAGE=auto` sets the TTS language to the detected user language while keeping `TTS_VOICE`; a fixed code keeps one language. |
+| Speech to text | Gnani Prisma `prisma-v3.0` | `STT_MODEL`, `STT_LANGUAGE` | Auto-detects the spoken language (no forced hint). `STT_LANGUAGE=multi` or `auto` (default) uses `indic-auto`; one code (`hi`/`hi-IN`) fixes the language; comma-separated codes (`hi,mr,en`, up to four) are `indic-auto` candidates. Auto-detect needs `prisma-v3.0`; `prisma-v2.5` works for a single fixed language. WebSocket streaming sends final transcripts only. |
+| Text to speech | Gnani Timbre `timbre-v3.0` (default voice `Avinash`; `timbre-v2.5` default `Pranav`) | `TTS_MODEL`, `TTS_VOICE`, `TTS_LANGUAGE` | Every Timbre voice speaks all ten supported languages (`bn-IN`, `en-IN`, `gu-IN`, `hi-IN`, `kn-IN`, `ml-IN`, `mr-IN`, `pa-IN`, `ta-IN`, `te-IN`). `TTS_LANGUAGE=auto` sets the TTS language to the detected user language while keeping `TTS_VOICE`; a fixed code keeps one language. |
 
 Environment values:
 
@@ -156,18 +173,16 @@ LLM_API_KEY=
 LLM_MODEL=claude-local
 SCREEN=off
 
-# Speech (Gnani); SIVA's own key, end users never enter one
+# Speech (Gnani only); can be set in Settings or .env
 GNANI_API_KEY=
-STT_PROVIDER=gnani
 STT_MODEL=prisma-v3.0
 STT_LANGUAGE=multi
-TTS_PROVIDER=gnani
 TTS_MODEL=timbre-v3.0
 TTS_VOICE=Avinash
 TTS_LANGUAGE=auto
 ```
 
-Only `gnani` is accepted for `STT_PROVIDER` and `TTS_PROVIDER`. `TTS_MODEL` must be `timbre-v2.5` or `timbre-v3.0`; `TTS_VOICE` must be a voice of that model (`TIMBRE_V25_VOICES` / `TIMBRE_V30_VOICES` in `pipecat_gnani`). The two voice sets do not overlap. If `TTS_VOICE` is empty, the engine uses the model's default (`Pranav` or `Avinash`). Unknown voice/model pairs fail when the service is constructed and show up in the status line.
+Speech is Gnani-only; there are no provider selectors. `TTS_MODEL` must be `timbre-v2.5` or `timbre-v3.0`; `TTS_VOICE` must be a voice of that model (`TIMBRE_V25_VOICES` / `TIMBRE_V30_VOICES` in `pipecat_gnani`). The two voice sets do not overlap. If `TTS_VOICE` is empty, the engine uses the model's default (`Pranav` or `Avinash`). Unknown voice/model pairs fail when the service is constructed and show up in the status line.
 
 Gnani limits: the ten supported STT/TTS languages are Indian locales (`-IN`); other languages are rejected at startup. `prisma-v3.0` auto-detection can confuse similar languages without candidates, so list two to four likely codes in `STT_LANGUAGE` if that happens. STT currently sends no interim transcripts, so user captions appear when an utterance is finalized. The multilingual TTS voice speaks all ten languages but a mixed-language reply uses the single active `language` setting (`auto` or the detected user language).
 
@@ -179,7 +194,7 @@ Test that the chosen model follows `[SCREEN]` and `[SILENT]`, and that its conte
 - Gnani receives the microphone audio and the AI reply text (for speech-to-text and text-to-speech). With a local AI, text and screenshots otherwise stay on the computer. With a cloud AI, text of everything heard in Live mode and requested screenshots are sent to it.
 - Screenshots are taken only when the AI replies with exactly `[SCREEN]` and the Screen toggle is on; each screenshot goes on a copy of the newest user message, never into stored history, and is never logged.
 - Live transcripts are sent to the local desktop UI over the local RTVI/WebRTC connection as sanitized server messages; UI markers `[SCREEN]` and `[SILENT]` are never sent as captions.
-- `GNANI_API_KEY` (SIVA's key) is stored in `.env` (ignored by git), never in source, and never shown in the app. A key shipped inside a desktop app can be extracted; for public releases, proxy speech through a server so the key stays on the backend.
+- `GNANI_API_KEY` (SIVA's key) is stored in `.env` (ignored by git) or the OS app config folder for installed builds, never in source, and is masked in Settings. A key shipped inside a desktop app can be extracted; for public releases, proxy speech through a server so the key stays on the backend.
 - Text that drew no reply stays in the in-memory history until the app quits.
 - Screen text is untrusted. The prompt says so. Never give the model tools that act on the computer without user confirmation.
 - Do not log screenshots. Pipecat debug logs contain transcripts; the server above should run at INFO level in releases.
@@ -196,13 +211,11 @@ LLM_MODEL=claude-local
 SCREEN=off
 # SYSTEM_PROMPT=
 
-# Speech (Gnani); SIVA's own key, end users never enter one
+# Speech (Gnani only); can be set in Settings or .env
 GNANI_API_KEY=
-STT_PROVIDER=gnani
 STT_MODEL=prisma-v3.0
 # STT_LANGUAGE: multi = auto-detect; or a code (hi-IN) / candidates (hi-IN,en-IN)
 STT_LANGUAGE=multi
-TTS_PROVIDER=gnani
 TTS_MODEL=timbre-v3.0
 TTS_VOICE=Avinash
 # TTS_LANGUAGE: auto = match the user's language; or a code (hi-IN, en-IN)
@@ -220,12 +233,17 @@ TTS_LANGUAGE=auto
 __pycache__/
 *.pyc
 
-# Node / desktop
-desktop/node_modules/
-desktop/dist/
+# Node
+node_modules/
+.turbo/
+apps/*/dist/
+apps/*/.next/
+apps/*/out/
 
 # Rust / Tauri
-desktop/src-tauri/target/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/engine-dist/
+apps/desktop/build/
 
 # Logs
 *.log
@@ -1067,7 +1085,7 @@ if __name__ == "__main__":
     uvicorn.run(app, host="127.0.0.1", port=int(env("PORT", "7860")))
 ```
 
-### 8.6 `desktop/package.json`
+### 8.6 `apps/desktop/package.json`
 
 ```json
 {
@@ -1078,6 +1096,8 @@ if __name__ == "__main__":
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "lint": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
     "build:engine": "node scripts/build-engine.mjs",
     "dist": "npm run build:engine && tauri build",
     "tauri": "tauri"
@@ -1106,7 +1126,7 @@ if __name__ == "__main__":
 }
 ```
 
-### 8.7 `desktop/tsconfig.json`
+### 8.7 `apps/desktop/tsconfig.json`
 
 ```json
 {
@@ -1118,21 +1138,30 @@ if __name__ == "__main__":
 }
 ```
 
-### 8.8 `desktop/vite.config.ts`
+### 8.8 `apps/desktop/vite.config.ts`
 
 ```ts
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
+import { resolve } from "node:path";
 import { defineConfig } from "vite";
 
 export default defineConfig({
   plugins: [react(), tailwindcss()],
   clearScreen: false,
   server: { port: 1420, strictPort: true },
+  build: {
+    rollupOptions: {
+      input: {
+        main: resolve(import.meta.dirname, "index.html"),
+        settings: resolve(import.meta.dirname, "settings.html"),
+      },
+    },
+  },
 });
 ```
 
-### 8.9 `desktop/index.html`
+### 8.9 `apps/desktop/index.html`
 
 ```html
 <!doctype html>
@@ -1149,7 +1178,7 @@ export default defineConfig({
 </html>
 ```
 
-### 8.10 `desktop/src/index.css`
+### 8.10 `apps/desktop/src/index.css`
 
 ```css
 @import "tailwindcss";
@@ -1416,9 +1445,14 @@ export default defineConfig({
     animation: none;
   }
 }
+
+input[type="password"]::-ms-reveal,
+input[type="password"]::-ms-clear {
+  display: none;
+}
 ```
 
-### 8.11 `desktop/src/main.tsx`
+### 8.11 `apps/desktop/src/main.tsx`
 
 ```tsx
 import { createRoot } from "react-dom/client";
@@ -1437,7 +1471,7 @@ import "./index.css";
 createRoot(document.getElementById("root")!).render(<App />);
 ```
 
-### 8.12 `desktop/src/engine.ts`
+### 8.12 `apps/desktop/src/engine.ts`
 
 ```ts
 export async function waitForEngine(url: string, token: string) {
@@ -1452,7 +1486,7 @@ export async function waitForEngine(url: string, token: string) {
 }
 ```
 
-### 8.13 `desktop/src/useVoice.ts`
+### 8.13 `apps/desktop/src/useVoice.ts`
 
 ```ts
 import { PipecatClient } from "@pipecat-ai/client-js";
@@ -2184,7 +2218,7 @@ export function useVoice() {
 }
 ```
 
-### 8.14 `desktop/src/App.tsx`
+### 8.14 `apps/desktop/src/App.tsx`
 
 ```tsx
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -2804,7 +2838,7 @@ export default function App() {
 }
 ```
 
-### 8.15 `desktop/src-tauri/Cargo.toml`
+### 8.15 `apps/desktop/src-tauri/Cargo.toml`
 
 ```toml
 [package]
@@ -2820,13 +2854,13 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
+tauri = { version = "2", features = ["tray-icon", "macos-private-api"] }
 tauri-plugin-global-shortcut = "2"
 serde = { version = "1", features = ["derive"] }
 uuid = { version = "1", features = ["v4"] }
 ```
 
-### 8.16 `desktop/src-tauri/build.rs`
+### 8.16 `apps/desktop/src-tauri/build.rs`
 
 ```rust
 fn main() {
@@ -2835,7 +2869,7 @@ fn main() {
 }
 ```
 
-### 8.17 `desktop/src-tauri/src/main.rs`
+### 8.17 `apps/desktop/src-tauri/src/main.rs`
 
 ```rust
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
@@ -2845,7 +2879,7 @@ fn main() {
 }
 ```
 
-### 8.18 `desktop/src-tauri/src/lib.rs`
+### 8.18 `apps/desktop/src-tauri/src/lib.rs`
 
 ```rust
 //! Desktop shell only: window, tray, shortcut and the Python engine process.
@@ -2904,7 +2938,7 @@ fn env_path() -> PathBuf {
             return PathBuf::from(path);
         }
     }
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.env")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.env")
 }
 
 fn parse_env(text: &str) -> HashMap<String, String> {
@@ -3135,8 +3169,8 @@ fn set_window_height(app: AppHandle, height: f64) -> Result<(), String> {
 
 fn start_engine(app: &AppHandle, token: &str, port: u16) -> std::io::Result<Child> {
     let (program, args, log_path, cwd) = if cfg!(debug_assertions) {
-        // Development layout: project/desktop/src-tauri.
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        // Development layout: project/apps/desktop/src-tauri.
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../..");
         let python = root.join(if cfg!(windows) {
             ".venv/Scripts/python.exe"
         } else {
@@ -3203,7 +3237,7 @@ pub fn run() {
             let config_path = if let Ok(path) = std::env::var("SIVA_ENV_PATH") {
                 PathBuf::from(path)
             } else if cfg!(debug_assertions) {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.env")
+                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../.env")
             } else {
                 let dir = app.path().app_config_dir()?;
                 fs::create_dir_all(&dir)?;
@@ -3301,7 +3335,7 @@ pub fn run() {
 }
 ```
 
-### 8.19 `desktop/src-tauri/tauri.conf.json`
+### 8.19 `apps/desktop/src-tauri/tauri.conf.json`
 
 ```json
 {
@@ -3346,19 +3380,24 @@ pub fn run() {
 }
 ```
 
-### 8.20 `desktop/src-tauri/capabilities/default.json`
+### 8.20 `apps/desktop/src-tauri/capabilities/default.json`
 
 ```json
 {
   "identifier": "default",
-  "windows": ["main"],
-  "permissions": ["core:default", "core:window:allow-start-dragging"]
+  "windows": ["main", "settings"],
+  "permissions": [
+    "core:default",
+    "core:window:allow-start-dragging",
+    "core:window:allow-close",
+    "core:window:allow-minimize"
+  ]
 }
 ```
 
-### 8.21 `desktop/src-tauri/Info.plist`
+### 8.21 `apps/desktop/src-tauri/Info.plist`
 
-```text
+```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -3369,7 +3408,7 @@ pub fn run() {
 </plist>
 ```
 
-### 8.22 `desktop/src/lib/tauriBridge.ts`
+### 8.22 `apps/desktop/src/lib/tauriBridge.ts`
 
 ```ts
 import { invoke } from "@tauri-apps/api/core";
@@ -3471,7 +3510,7 @@ export function listenHostEvents(
 }
 ```
 
-### 8.23 `desktop/src/core/session.ts`
+### 8.23 `apps/desktop/src/core/session.ts`
 
 ```ts
 import {
@@ -3941,7 +3980,7 @@ export function sessionReducer(
 }
 ```
 
-### 8.24 `desktop/src/core/transcriptFilter.ts`
+### 8.24 `apps/desktop/src/core/transcriptFilter.ts`
 
 ```ts
 const BLOCKED_TAGS = ["[SCREEN]", "[SILENT]"] as const;
@@ -4049,7 +4088,7 @@ export function formatLanguageLabel(language?: string | null): string | undefine
 }
 ```
 
-### 8.25 `desktop/src/components/VoiceOrb.tsx`
+### 8.25 `apps/desktop/src/components/VoiceOrb.tsx`
 
 ```tsx
 import { useEffect, useRef } from "react";
@@ -4452,7 +4491,7 @@ export function VoiceOrb({ status, muted, audioLevel, compact = false }: VoiceOr
 }
 ```
 
-### 8.26 `desktop/src/components/StatusIndicator.tsx`
+### 8.26 `apps/desktop/src/components/StatusIndicator.tsx`
 
 ```tsx
 import { AlertCircle, AudioLines, Ear, Loader2, Square } from "lucide-react";
@@ -4575,7 +4614,7 @@ export function StatusIndicator({
 }
 ```
 
-### 8.27 `desktop/src/components/TranscriptPanel.tsx`
+### 8.27 `apps/desktop/src/components/TranscriptPanel.tsx`
 
 ```tsx
 import { useEffect, useRef } from "react";
@@ -4728,7 +4767,7 @@ export function TranscriptPanel({ transcripts, isSessionActive, onClear }: Trans
 }
 ```
 
-### 8.28 `desktop/src/components/SivaIcon.tsx`
+### 8.28 `apps/desktop/src/components/SivaIcon.tsx`
 
 ```tsx
 import { useId } from "react";
@@ -4800,12 +4839,17 @@ export function SivaIcon({ size = "sm", className = "" }: SivaIconProps) {
 }
 ```
 
-The app icon SVG lives at `desktop/src/assets/images/siva-icon.svg` (from the reference UI). `SivaIcon.tsx` inlines the same artwork, and the Tauri bundle icons in `desktop/src-tauri/icons/` are generated from that SVG with `npm run tauri icon src/assets/images/siva-icon.svg`.
-
-### 8.29 `desktop/src/SettingsWindow.tsx`
+### 8.29 `apps/desktop/src/SettingsWindow.tsx`
 
 ```tsx
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import {
   AlertCircle,
   AudioLines,
@@ -4954,6 +4998,61 @@ function KeyStatus({ isSet }: { isSet: boolean }) {
       />
       {isSet ? "Set" : "Missing"}
     </span>
+  );
+}
+
+function SecretInput({
+  id,
+  value,
+  onChange,
+  onBlur,
+  onKeyDown,
+  placeholder,
+  show,
+  onToggleShow,
+}: {
+  id: string;
+  value: string;
+  onChange: (event: ChangeEvent<HTMLInputElement>) => void;
+  onBlur: () => void;
+  onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
+  placeholder: string;
+  show: boolean;
+  onToggleShow: () => void;
+}) {
+  return (
+    <div className="relative flex-1 min-w-0">
+      <input
+        id={id}
+        type={show ? "text" : "password"}
+        value={value}
+        onChange={onChange}
+        onBlur={onBlur}
+        onKeyDown={onKeyDown}
+        placeholder={placeholder}
+        autoComplete="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        className={`${INPUT_CLASS} pr-9`}
+      />
+      {value.length > 0 && (
+        <button
+          type="button"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={onToggleShow}
+          aria-label={show ? "Hide API key" : "Show API key"}
+          aria-pressed={show}
+          title={show ? "Hide API key" : "Show API key"}
+          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md inline-flex items-center justify-center text-ink-3 hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 cursor-pointer"
+        >
+          {show ? (
+            <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+          ) : (
+            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+          )}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -5161,7 +5260,11 @@ export default function SettingsWindow() {
     const value = draft[draftKey].trim();
     if (!value) return;
     const view = await saveKey(key, value);
-    if (view) setDraft((prev) => ({ ...prev, [draftKey]: "" }));
+    if (view) {
+      setDraft((prev) => ({ ...prev, [draftKey]: "" }));
+      if (draftKey === "llm_key") setShowLlmKey(false);
+      else setShowGnaniKey(false);
+    }
   };
 
   const clearSecret = async (
@@ -5169,7 +5272,11 @@ export default function SettingsWindow() {
     draftKey: "llm_key" | "gnani_key"
   ) => {
     const view = await saveKey(key, "");
-    if (view) setDraft((prev) => ({ ...prev, [draftKey]: "" }));
+    if (view) {
+      setDraft((prev) => ({ ...prev, [draftKey]: "" }));
+      if (draftKey === "llm_key") setShowLlmKey(false);
+      else setShowGnaniKey(false);
+    }
   };
 
   const changeTtsModel = async (modelId: string) => {
@@ -5592,36 +5699,22 @@ export default function SettingsWindow() {
                       API key
                     </FieldLabel>
                     <div className="flex items-center gap-1.5">
-                      <div className="relative flex-1 min-w-0">
-                        <input
-                          id="sw-llm-key"
-                          type={showLlmKey ? "text" : "password"}
-                          value={draft.llm_key}
-                          onChange={(event) =>
-                            setDraft((prev) => ({ ...prev, llm_key: event.target.value }))
-                          }
-                          onBlur={() => void commitSecret("LLM_API_KEY", "llm_key")}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter") event.currentTarget.blur();
-                          }}
-                          placeholder={settings.llm_key_set ? "•••••••••••• (saved)" : "Enter API key"}
-                          autoComplete="off"
-                          className={`${INPUT_CLASS} pr-9`}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowLlmKey((prev) => !prev)}
-                          aria-label={showLlmKey ? "Hide API key" : "Show API key"}
-                          title={showLlmKey ? "Hide API key" : "Show API key"}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md inline-flex items-center justify-center text-ink-3 hover:text-ink cursor-pointer"
-                        >
-                          {showLlmKey ? (
-                            <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
-                          ) : (
-                            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
-                        </button>
-                      </div>
+                      <SecretInput
+                        id="sw-llm-key"
+                        value={draft.llm_key}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setDraft((prev) => ({ ...prev, llm_key: value }));
+                          if (!value) setShowLlmKey(false);
+                        }}
+                        onBlur={() => void commitSecret("LLM_API_KEY", "llm_key")}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") event.currentTarget.blur();
+                        }}
+                        placeholder={settings.llm_key_set ? "••••••••••••" : "Enter API key"}
+                        show={showLlmKey}
+                        onToggleShow={() => setShowLlmKey((prev) => !prev)}
+                      />
                       {settings.llm_key_set && (
                         <button
                           type="button"
@@ -5779,38 +5872,22 @@ export default function SettingsWindow() {
                       Gnani API key
                     </FieldLabel>
                     <div className="flex items-center gap-1.5">
-                      <div className="relative flex-1 min-w-0">
-                        <input
-                          id="sw-gnani-key"
-                          type={showGnaniKey ? "text" : "password"}
-                          value={draft.gnani_key}
-                          onChange={(event) =>
-                            setDraft((prev) => ({ ...prev, gnani_key: event.target.value }))
-                          }
-                          onBlur={() => void commitSecret("GNANI_API_KEY", "gnani_key")}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter") event.currentTarget.blur();
-                          }}
-                          placeholder={
-                            settings.gnani_key_set ? "•••••••••••• (saved)" : "Enter Gnani API key"
-                          }
-                          autoComplete="off"
-                          className={`${INPUT_CLASS} pr-9`}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowGnaniKey((prev) => !prev)}
-                          aria-label={showGnaniKey ? "Hide API key" : "Show API key"}
-                          title={showGnaniKey ? "Hide API key" : "Show API key"}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md inline-flex items-center justify-center text-ink-3 hover:text-ink cursor-pointer"
-                        >
-                          {showGnaniKey ? (
-                            <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
-                          ) : (
-                            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
-                        </button>
-                      </div>
+                      <SecretInput
+                        id="sw-gnani-key"
+                        value={draft.gnani_key}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setDraft((prev) => ({ ...prev, gnani_key: value }));
+                          if (!value) setShowGnaniKey(false);
+                        }}
+                        onBlur={() => void commitSecret("GNANI_API_KEY", "gnani_key")}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") event.currentTarget.blur();
+                        }}
+                        placeholder={settings.gnani_key_set ? "••••••••••••" : "Enter Gnani API key"}
+                        show={showGnaniKey}
+                        onToggleShow={() => setShowGnaniKey((prev) => !prev)}
+                      />
                       {settings.gnani_key_set && (
                         <button
                           type="button"
@@ -5826,7 +5903,8 @@ export default function SettingsWindow() {
                     <div className="flex items-center gap-2 flex-wrap">
                       <KeyStatus isSet={settings.gnani_key_set} />
                       <span className="text-[10.5px] leading-snug text-ink-2">
-                        Shared by speech-to-text and text-to-speech. Stored locally in .env.
+                        Shared by speech-to-text and text-to-speech. Stored locally in .env. Leave
+                        blank to keep the saved key.
                       </span>
                     </div>
                   </Card>
@@ -6021,20 +6099,8 @@ export default function SettingsWindow() {
                   </Card>
 
                   <Card>
-                    <FieldLabel>Required setup</FieldLabel>
+                    <FieldLabel>LLM Setup</FieldLabel>
                     <ul className="flex flex-col gap-1.5 text-[11.5px]">
-                      <li className="flex items-center gap-2">
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full ${
-                            settings.gnani_key_set ? "bg-accent-2" : "bg-signal"
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <span className="text-ink-2">Gnani API key</span>
-                        <span className="ml-auto text-ink-3">
-                          {settings.gnani_key_set ? "Set" : "Missing"}
-                        </span>
-                      </li>
                       <li className="flex items-center gap-2">
                         <span
                           className={`w-1.5 h-1.5 rounded-full ${
@@ -6061,6 +6127,24 @@ export default function SettingsWindow() {
                       </li>
                     </ul>
                   </Card>
+
+                  <Card>
+                    <FieldLabel>Speech Setup</FieldLabel>
+                    <ul className="flex flex-col gap-1.5 text-[11.5px]">
+                      <li className="flex items-center gap-2">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            settings.gnani_key_set ? "bg-accent-2" : "bg-signal"
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <span className="text-ink-2">Gnani API key</span>
+                        <span className="ml-auto text-ink-3">
+                          {settings.gnani_key_set ? "Set" : "Missing"}
+                        </span>
+                      </li>
+                    </ul>
+                  </Card>
                 </div>
               </div>
             )}
@@ -6072,7 +6156,7 @@ export default function SettingsWindow() {
 }
 ```
 
-### 8.30 `desktop/src/core/theme.ts`
+### 8.30 `apps/desktop/src/core/theme.ts`
 
 ```ts
 export type ThemeId = "system" | "light" | "dark";
@@ -6135,7 +6219,7 @@ export function watchSystemTheme(onChange: () => void): () => void {
 }
 ```
 
-### 8.31 `desktop/src/components/FilledIcons.tsx`
+### 8.31 `apps/desktop/src/components/FilledIcons.tsx`
 
 ```tsx
 import { useId } from "react";
@@ -6273,6 +6357,647 @@ export function MonitorOffFilled({ className }: IconProps) {
 }
 ```
 
+### 8.32 `package.json`
+
+```json
+{
+  "name": "voiceassistant",
+  "private": true,
+  "packageManager": "npm@11.16.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "turbo dev",
+    "build": "turbo build",
+    "lint": "turbo lint",
+    "typecheck": "turbo typecheck",
+    "dev:desktop": "npm run tauri --workspace apps/desktop -- dev",
+    "dev:landing": "npm run dev --workspace apps/landing",
+    "build:engine": "npm run build:engine --workspace apps/desktop",
+    "dist": "npm run dist --workspace apps/desktop"
+  },
+  "devDependencies": {
+    "turbo": "^2.0.0"
+  }
+}
+```
+
+### 8.33 `turbo.json`
+
+```json
+{
+  "$schema": "https://turbo.build/schema.json",
+  "tasks": {
+    "dev": {
+      "cache": false,
+      "persistent": true
+    },
+    "build": {
+      "dependsOn": ["^build"],
+      "outputs": ["dist/**"]
+    },
+    "lint": {},
+    "typecheck": {}
+  }
+}
+```
+
+### 8.34 `apps/desktop/scripts/build-engine.mjs`
+
+```js
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, rmSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+const desktopDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+const root = resolve(desktopDir, "../..");
+const python =
+  process.platform === "win32"
+    ? join(root, ".venv", "Scripts", "python.exe")
+    : join(root, ".venv", "bin", "python");
+const distDir = join(desktopDir, "src-tauri", "engine-dist");
+const workDir = join(desktopDir, "build", "engine");
+const specDir = join(desktopDir, "build", "engine-spec");
+
+if (!existsSync(python)) {
+  console.error(`Python venv not found at ${python}. Create .venv and install engine/requirements.txt first.`);
+  process.exit(1);
+}
+
+rmSync(distDir, { recursive: true, force: true });
+mkdirSync(workDir, { recursive: true });
+mkdirSync(specDir, { recursive: true });
+
+const args = [
+  "-m",
+  "PyInstaller",
+  "--noconfirm",
+  "--clean",
+  "--onedir",
+  "--name",
+  "siva-engine",
+  "--distpath",
+  distDir,
+  "--workpath",
+  workDir,
+  "--specpath",
+  specDir,
+  "--paths",
+  join(root, "engine"),
+  "--collect-all",
+  "pipecat",
+  "--collect-all",
+  "pipecat_gnani",
+  "--collect-all",
+  "gnani",
+  "--collect-all",
+  "loguru",
+  "--collect-all",
+  "uvicorn",
+  "--collect-all",
+  "fastapi",
+  "--collect-all",
+  "starlette",
+  "--collect-all",
+  "pydantic",
+  "--collect-all",
+  "aiohttp",
+  "--collect-all",
+  "websockets",
+  "--collect-all",
+  "mss",
+  "--collect-all",
+  "PIL",
+  "--exclude-module",
+  "cv2",
+  "--exclude-module",
+  "onnxruntime",
+  "--exclude-module",
+  "ctranslate2",
+  "--exclude-module",
+  "tensorflow",
+  "--exclude-module",
+  "torch",
+  "--exclude-module",
+  "torchaudio",
+  "--exclude-module",
+  "torchvision",
+  "--exclude-module",
+  "transformers",
+  "--exclude-module",
+  "tokenizers",
+  "--exclude-module",
+  "hf_xet",
+  "--exclude-module",
+  "tkinter",
+  "--exclude-module",
+  "_tkinter",
+  "--exclude-module",
+  "matplotlib",
+  "--exclude-module",
+  "scipy",
+  "--exclude-module",
+  "pandas",
+  "--exclude-module",
+  "sympy",
+  "--exclude-module",
+  "IPython",
+  "--exclude-module",
+  "pytest",
+  "--exclude-module",
+  "sklearn",
+  "--exclude-module",
+  "numba",
+  "--exclude-module",
+  "llvmlite",
+  "--hidden-import",
+  "uvicorn.logging",
+  "--hidden-import",
+  "uvicorn.loops.auto",
+  "--hidden-import",
+  "uvicorn.protocols.http.auto",
+  "--hidden-import",
+  "uvicorn.protocols.websockets.auto",
+  "--hidden-import",
+  "uvicorn.lifespan.on",
+  join(root, "engine", "server.py"),
+];
+
+const result = spawnSync(python, args, { stdio: "inherit", cwd: root });
+process.exit(result.status ?? 1);
+```
+
+### 8.35 `apps/desktop/settings.html`
+
+```html
+<!doctype html>
+<html lang="en" class="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Settings</title>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/settings.tsx"></script>
+  </body>
+</html>
+```
+
+### 8.36 `apps/desktop/src/settings.tsx`
+
+```tsx
+import { createRoot } from "react-dom/client";
+import "@fontsource/dm-sans/latin-400.css";
+import "@fontsource/dm-sans/latin-400-italic.css";
+import "@fontsource/dm-sans/latin-500.css";
+import "@fontsource/dm-sans/latin-600.css";
+import "@fontsource/plus-jakarta-sans/latin-500.css";
+import "@fontsource/plus-jakarta-sans/latin-600.css";
+import "@fontsource/plus-jakarta-sans/latin-700.css";
+import "@fontsource/jetbrains-mono/latin-400.css";
+import "@fontsource/jetbrains-mono/latin-500.css";
+import SettingsWindow from "./SettingsWindow";
+import "./index.css";
+
+createRoot(document.getElementById("root")!).render(<SettingsWindow />);
+```
+
+### 8.37 `apps/desktop/src/lib/settingsApi.ts`
+
+```ts
+import { invoke } from "@tauri-apps/api/core";
+import { emit, listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import type { ThemeId } from "../core/theme";
+import { isTauriEnvironment } from "./tauriBridge";
+
+export type SettingKey =
+  | "LLM_BASE_URL"
+  | "LLM_API_KEY"
+  | "LLM_MODEL"
+  | "SCREEN"
+  | "SYSTEM_PROMPT"
+  | "GNANI_API_KEY"
+  | "STT_MODEL"
+  | "STT_LANGUAGE"
+  | "TTS_MODEL"
+  | "TTS_VOICE"
+  | "TTS_LANGUAGE";
+
+export interface SettingsView {
+  llm_base_url: string;
+  llm_model: string;
+  llm_key_set: boolean;
+  gnani_key_set: boolean;
+  screen: string;
+  system_prompt: string;
+  stt_model: string;
+  stt_language: string;
+  tts_model: string;
+  tts_voice: string;
+  tts_language: string;
+  configured: boolean;
+  env_path: string;
+}
+
+export interface GnaniTtsModel {
+  id: string;
+  default_voice: string;
+  voices: string[];
+}
+
+export interface GnaniCatalog {
+  stt_models: string[];
+  stt_languages: { code: string; label: string }[];
+  tts_models: GnaniTtsModel[];
+  tts_languages: { code: string; label: string }[];
+}
+
+export interface TestLlmResult {
+  ok: boolean;
+  status: "connected" | "unreachable" | "unauthorized" | "error";
+  message: string;
+}
+
+export interface TestTtsResult {
+  ok: boolean;
+  message: string;
+  audio?: Blob;
+}
+
+export interface LlmModelsResult {
+  ok: boolean;
+  models: string[];
+  message?: string;
+}
+
+const FALLBACK_LANGUAGES = [
+  { code: "bn-IN", label: "Bengali" },
+  { code: "en-IN", label: "English" },
+  { code: "gu-IN", label: "Gujarati" },
+  { code: "hi-IN", label: "Hindi" },
+  { code: "kn-IN", label: "Kannada" },
+  { code: "ml-IN", label: "Malayalam" },
+  { code: "mr-IN", label: "Marathi" },
+  { code: "pa-IN", label: "Punjabi" },
+  { code: "ta-IN", label: "Tamil" },
+  { code: "te-IN", label: "Telugu" },
+];
+
+const FALLBACK_V25_VOICES = [
+  "Ambuja", "Asmita", "Bhavna", "Brinda", "Chitra", "Deepak", "Devika", "Dhruva", "Falak",
+  "Girish", "Hemraj", "Ishaan", "Jalaj", "Jwala", "Kaveri", "Kavin", "Kirra", "Lavanya",
+  "Lehara", "Mehuli", "Nalini", "Noopur", "Omkar", "Poorvi", "Pranav", "Reshma", "Riyaan",
+  "Roopesh", "Saanvi", "Shlok", "Suhana", "Trisha", "Trupti", "Urmila", "Varuni", "Vedika",
+  "Veera", "Vikrant", "Yashvi", "Yukti", "Zahira", "Zayan",
+];
+
+const FALLBACK_V30_VOICES = [
+  "Anitasingh", "Arko", "Avinash", "Chetana", "Devansh", "Harshad", "Kalpana", "Lakshmi",
+  "Lakshmidevi", "Mahendra", "Manjunath", "Neelam", "Nitin", "Prakash", "Priyasharm",
+  "Rahulmehta", "Rajeev", "Rajni", "Rakesh", "Rekha", "Riyaa", "Santosh", "Shivani",
+  "Shruthi", "Shubham", "Sneha", "Sohini", "Sunaina", "Swathi", "Tarika", "Vasudha",
+  "Vikramdasu", "Vinod", "Yashraj",
+];
+
+export const FALLBACK_CATALOG: GnaniCatalog = {
+  stt_models: ["prisma-v3.0"],
+  stt_languages: FALLBACK_LANGUAGES,
+  tts_models: [
+    { id: "timbre-v3.0", default_voice: "Avinash", voices: FALLBACK_V30_VOICES },
+    { id: "timbre-v2.5", default_voice: "Pranav", voices: FALLBACK_V25_VOICES },
+  ],
+  tts_languages: FALLBACK_LANGUAGES,
+};
+
+interface MockSettings {
+  llm_base_url: string;
+  llm_model: string;
+  llm_key_set: boolean;
+  gnani_key_set: boolean;
+  screen: string;
+  system_prompt: string;
+  stt_model: string;
+  stt_language: string;
+  tts_model: string;
+  tts_voice: string;
+  tts_language: string;
+}
+
+const MOCK_KEY = "siva.mockSettings";
+const MOCK_DEFAULTS: MockSettings = {
+  llm_base_url: "http://localhost:4000",
+  llm_model: "claude-local",
+  llm_key_set: true,
+  gnani_key_set: true,
+  screen: "off",
+  system_prompt: "",
+  stt_model: "prisma-v3.0",
+  stt_language: "multi",
+  tts_model: "timbre-v3.0",
+  tts_voice: "Avinash",
+  tts_language: "auto",
+};
+
+function readMock(): MockSettings {
+  try {
+    const raw = window.localStorage.getItem(MOCK_KEY);
+    if (raw) return { ...MOCK_DEFAULTS, ...JSON.parse(raw) };
+  } catch {}
+  return { ...MOCK_DEFAULTS };
+}
+
+function mockView(mock: MockSettings): SettingsView {
+  return {
+    ...mock,
+    configured: mock.gnani_key_set && Boolean(mock.llm_base_url.trim()) && Boolean(mock.llm_model.trim()),
+    env_path: ".env",
+  };
+}
+
+function saveMock(mock: MockSettings): void {
+  try {
+    window.localStorage.setItem(MOCK_KEY, JSON.stringify(mock));
+  } catch {}
+}
+
+export async function getSettings(): Promise<SettingsView> {
+  if (isTauriEnvironment()) {
+    return invoke<SettingsView>("get_settings");
+  }
+  return mockView(readMock());
+}
+
+export async function updateSetting(key: SettingKey, value: string): Promise<SettingsView> {
+  if (isTauriEnvironment()) {
+    return invoke<SettingsView>("update_setting", { key, value });
+  }
+  const mock = readMock();
+  const trimmed = value.trim();
+  switch (key) {
+    case "LLM_BASE_URL":
+      mock.llm_base_url = trimmed;
+      break;
+    case "LLM_MODEL":
+      mock.llm_model = trimmed;
+      break;
+    case "LLM_API_KEY":
+      mock.llm_key_set = trimmed.length > 0;
+      break;
+    case "GNANI_API_KEY":
+      mock.gnani_key_set = trimmed.length > 0;
+      break;
+    case "SCREEN":
+      mock.screen = trimmed === "on" ? "on" : "off";
+      break;
+    case "SYSTEM_PROMPT":
+      mock.system_prompt = trimmed;
+      break;
+    case "STT_MODEL":
+      mock.stt_model = trimmed || "prisma-v3.0";
+      break;
+    case "STT_LANGUAGE":
+      mock.stt_language = trimmed || "multi";
+      break;
+    case "TTS_MODEL": {
+      mock.tts_model = trimmed || "timbre-v3.0";
+      const model = FALLBACK_CATALOG.tts_models.find((item) => item.id === mock.tts_model);
+      mock.tts_voice = model?.default_voice ?? "Avinash";
+      break;
+    }
+    case "TTS_VOICE":
+      mock.tts_voice = trimmed;
+      break;
+    case "TTS_LANGUAGE":
+      mock.tts_language = trimmed || "auto";
+      break;
+  }
+  saveMock(mock);
+  return mockView(mock);
+}
+
+export async function openSettingsWindow(): Promise<void> {
+  if (isTauriEnvironment()) {
+    try {
+      await invoke("open_settings");
+    } catch {}
+    return;
+  }
+  window.open("/settings.html", "_blank", "width=900,height=660");
+}
+
+export async function closeSettingsWindow(): Promise<void> {
+  if (isTauriEnvironment()) {
+    try {
+      await getCurrentWindow().close();
+    } catch {}
+    return;
+  }
+  window.close();
+}
+
+interface EngineInfo {
+  url: string;
+  token: string;
+}
+
+async function getEngineInfo(): Promise<EngineInfo | null> {
+  if (!isTauriEnvironment()) return null;
+  try {
+    return await invoke<EngineInfo>("engine_info");
+  } catch {
+    return null;
+  }
+}
+
+export async function getGnaniCatalog(): Promise<GnaniCatalog> {
+  const info = await getEngineInfo();
+  if (!info) return FALLBACK_CATALOG;
+  try {
+    const response = await fetch(info.url + "/api/gnani-catalog", {
+      headers: { "x-engine-token": info.token },
+    });
+    if (!response.ok) return FALLBACK_CATALOG;
+    const data = (await response.json()) as GnaniCatalog;
+    if (!data.stt_models || !data.tts_models) return FALLBACK_CATALOG;
+    return data;
+  } catch {
+    return FALLBACK_CATALOG;
+  }
+}
+
+export async function testLlmConnection(): Promise<TestLlmResult> {
+  const info = await getEngineInfo();
+  if (!info) {
+    return { ok: false, status: "unreachable", message: "Engine is not reachable." };
+  }
+  try {
+    const response = await fetch(info.url + "/api/test-llm", {
+      method: "POST",
+      headers: { "x-engine-token": info.token },
+    });
+    if (!response.ok) {
+      return { ok: false, status: "error", message: `Engine returned HTTP ${response.status}.` };
+    }
+    return (await response.json()) as TestLlmResult;
+  } catch {
+    return { ok: false, status: "unreachable", message: "Engine is not reachable." };
+  }
+}
+
+export async function getLlmModels(): Promise<LlmModelsResult> {
+  const info = await getEngineInfo();
+  if (!info) {
+    return { ok: false, models: [], message: "Engine is not reachable." };
+  }
+  try {
+    const response = await fetch(info.url + "/api/llm-models", {
+      headers: { "x-engine-token": info.token },
+    });
+    if (!response.ok) {
+      return { ok: false, models: [], message: `Engine returned HTTP ${response.status}.` };
+    }
+    return (await response.json()) as LlmModelsResult;
+  } catch {
+    return { ok: false, models: [], message: "Engine is not reachable." };
+  }
+}
+
+export async function testTtsVoice(): Promise<TestTtsResult> {
+  const info = await getEngineInfo();
+  if (!info) {
+    return { ok: false, message: "Engine is not reachable." };
+  }
+  try {
+    const response = await fetch(info.url + "/api/test-tts", {
+      method: "POST",
+      headers: { "x-engine-token": info.token },
+    });
+    if (!response.ok) {
+      let message = `Voice test failed (HTTP ${response.status}).`;
+      try {
+        const data = await response.json();
+        if (data?.error) message = String(data.error);
+      } catch {}
+      return { ok: false, message };
+    }
+    return { ok: true, message: "Playing test voice…", audio: await response.blob() };
+  } catch {
+    return { ok: false, message: "Engine is not reachable." };
+  }
+}
+
+function bindEvent<T>(
+  eventName: string,
+  windowName: string,
+  handler: (payload: T) => void
+): () => void {
+  const windowHandler = (event: Event) => {
+    handler((event as CustomEvent<T>).detail);
+  };
+  window.addEventListener(windowName, windowHandler);
+  let disposed = false;
+  let unlisten: UnlistenFn | undefined;
+  if (isTauriEnvironment()) {
+    void listen<T>(eventName, (event) => handler(event.payload))
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      })
+      .catch(() => {});
+  }
+  return () => {
+    disposed = true;
+    window.removeEventListener(windowName, windowHandler);
+    unlisten?.();
+  };
+}
+
+function sendEvent<T>(eventName: string, windowName: string, payload?: T): void {
+  if (isTauriEnvironment()) {
+    void emit(eventName, payload).catch(() => {});
+  }
+  window.dispatchEvent(new CustomEvent(windowName, { detail: payload }));
+}
+
+export function emitSettingsChanged(view: SettingsView): void {
+  sendEvent("siva-settings-changed", "siva:settings-changed", view);
+}
+
+export function listenSettingsChanged(handler: (view: SettingsView) => void): () => void {
+  return bindEvent<SettingsView>("siva-settings-changed", "siva:settings-changed", handler);
+}
+
+export function emitThemeChanged(theme: ThemeId): void {
+  sendEvent("siva-theme-changed", "siva:theme-changed", theme);
+}
+
+export function listenThemeChanged(handler: (theme: ThemeId) => void): () => void {
+  return bindEvent<ThemeId>("siva-theme-changed", "siva:theme-changed", handler);
+}
+
+export function emitAudioChanged(): void {
+  sendEvent("siva-audio-changed", "siva:audio-changed", null);
+}
+
+export function listenAudioChanged(handler: () => void): () => void {
+  return bindEvent<null>("siva-audio-changed", "siva:audio-changed", handler);
+}
+```
+
+### 8.38 `apps/landing/package.json`
+
+```json
+{
+  "name": "siva-landing",
+  "private": true,
+  "version": "0.1.0",
+  "scripts": {
+    "dev": "next dev -p 3000 --hostname 0.0.0.0",
+    "build": "next build",
+    "start": "next start -p 3000",
+    "lint": "tsc --noEmit",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@fontsource/dm-sans": "^6.0.1",
+    "@fontsource/jetbrains-mono": "^6.0.1",
+    "@fontsource/plus-jakarta-sans": "^6.0.1",
+    "framer-motion": "^15.0.3",
+    "lucide-react": "^0.546.0",
+    "next": "^16.5.3",
+    "react": "^19.0.1",
+    "react-dom": "^19.0.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/postcss": "^4.3.3",
+    "@types/node": "^22.14.0",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "postcss": "^8.5.0",
+    "tailwindcss": "^4.3.3",
+    "typescript": "^7.0.2"
+  }
+}
+```
+
+### 8.39 `apps/landing/next.config.ts`
+
+```ts
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {
+  poweredByHeader: false,
+  compress: true,
+};
+
+export default nextConfig;
+```
+
 ## 9. Milestones
 
 ### M1: Engine
@@ -6280,10 +7005,10 @@ export function MonitorOffFilled({ className }: IconProps) {
 - [ ] The operator's Gnani key in `.env` is picked up by the engine.
 - [ ] `/api/offer` refuses with a clear error when the key is missing.
 
-### M2: Desktop app (`npm run tauri dev`)
+### M2: Desktop app (`npm run dev:desktop` or `cd apps/desktop && npm run tauri dev`)
 - [ ] Small window at the bottom right, plus a tray icon.
 - [ ] The transparent rounded glass card shows the compact header and control row; Transcript opens/closes the drawer and the window resizes to fit while keeping its top edge fixed; dragging moves the window.
-- [ ] No key prompt is shown to the user; SIVA's own key from `.env` is used.
+- [ ] First run shows **Setup needed** and opens Settings when required config is missing; an existing `.env` counts as configured.
 - [ ] **Live** reaches "Listening" (allow the microphone).
 - [ ] "What is on my screen?" gets a correct spoken answer; a reply that needs the screen uses `[SCREEN]` and is answered only after the screenshot.
 - [ ] Talking to another person produces no speech and no assistant caption.
@@ -6307,7 +7032,7 @@ export function MonitorOffFilled({ className }: IconProps) {
 6. Reload `.env` config without restarting the engine.
 
 ### M4: Settings and history
-Settings window (URL, model, voice, language, microphone, speaker), saved transcript history, text input, interrupt button.
+Settings window (General, Audio, AI & LLM, Speech, About) with auto-save, masked keys, Gnani catalog, LLM model list, connection tests and first-run setup is implemented. Saved transcript history, text input and an interrupt button remain future work.
 
 ### M5: Memory
 SQLite in the app data folder for conversations and preferences, with retention setting, search, export and delete. Store no screenshots. Keep short-term context separate from long-term memory.
@@ -6316,10 +7041,10 @@ SQLite in the app data folder for conversations and preferences, with retention 
 Read the active window title and accessibility text (Windows UI Automation, macOS Accessibility API) behind one `get_screen_context()` interface with a file per system. Send that first, and the image when it is not enough.
 
 ### M7: Packaging
-1. Package the engine with PyInstaller on each system.
-2. Bundle it as a Tauri sidecar; change `start_engine()`, and keep `.env` and logs in the app data folder.
-3. Build MSI and DMG. Sign and notarize the macOS app.
-- [ ] A computer without Python, Node or Rust can install and run it.
+1. [x] Package the engine with PyInstaller onedir (`npm run build:engine`); Windows verified, macOS via GitHub Actions.
+2. [x] Bundle it as a Tauri resource; `start_engine()` runs the bundled `siva-engine` in release builds and `.venv` Python in dev; `.env` and logs live in the OS app config/log folders.
+3. [x] Build NSIS/MSI on Windows; DMG on macOS via `.github/workflows/release.yml`. Signing and notarization for macOS remain pending.
+- [ ] A computer without Python, Node or Rust can install and run it (Windows installers built; macOS installer pending CI run).
 
 ### Later, only if the user asks
 Desktop actions (open apps, click, type). Require confirmation for consequential actions, keep an action log and a stop button, and never run shell commands from model output.
@@ -6347,8 +7072,9 @@ For `make_stt`: `STT_LANGUAGE=multi`/`auto` sets `language="indic-auto"` with no
 
 | Symptom | Cause and fix |
 |---|---|
-| "Speech service is not configured" | Set SIVA's `GNANI_API_KEY` in `.env` and restart the engine. |
-| "STT_PROVIDER=... is not supported" | Only `gnani` is supported; fix `.env`. |
+| "Speech service is not configured" | Set SIVA's `GNANI_API_KEY` in Settings or `.env` and restart the engine. |
+| Main bar shows "Setup needed" | Required config is missing; Settings opens automatically. Save the Gnani key plus LLM base URL and model. |
+| Settings window is blank or unresponsive | `open_settings` must stay async; the tray opens Settings from a spawned thread. |
 | "TTS_MODEL must be timbre-v2.5 or timbre-v3.0" | Use one of those Gnani TTS models. |
 | "Unsupported voice ... for model" | Pick a voice from the model's list; the two Timbre voice sets do not overlap. |
 | "STT_MODEL=prisma-v3.0 is required for automatic language detection" | Use `prisma-v3.0` for `STT_LANGUAGE=multi`/`auto` or set one fixed language code. |
@@ -6359,7 +7085,8 @@ For `make_stt`: `STT_LANGUAGE=multi`/`auto` sets `language="indic-auto"` with no
 | "Devices failed to start ... dailywebrtc" | Keep `WavMediaManager`; the default loads from a CDN. |
 | "Refused to connect" or "Refused to load" | Content security policy in `tauri.conf.json`. |
 | Stays on "Starting" | Read `engine.log`. Usually a missing package or an engine error. |
-| Port 7860 in use | Close the other engine or change `PORT` in `lib.rs` and the policy. |
+| Engine port conflict | The app binds an available local port and falls back to 7860; close any stale engine process. |
+| Bundled engine missing in an installed build | Run `npm run build:engine` before `npm run dist` so `apps/desktop/src-tauri/engine-dist/siva-engine/` exists. |
 | Microphone blocked on macOS | System Settings > Privacy & Security > Microphone. |
 | Black or wallpaper-only screenshot | Grant Screen Recording permission. |
 | Linux: Live fails | Many Linux webviews lack WebRTC. Linux is not a target. |
@@ -6372,10 +7099,12 @@ Tested offline on Windows with Python 3.13.3:
 - `/health` and `/api/offer` missing-key refusal (`Speech service is not configured.`).
 - `make_stt` and `make_tts` construct the Gnani streaming services from `.env` values (`prisma-v3.0` / `indic-auto` / `transcribe`; `timbre-v3.0` / `Avinash` / `auto`); language-code normalization (`hi`/`hi-IN`/`mr` → `hi-IN`/`mr-IN`), candidate lists, and `VoiceLanguage` language-update mapping were unit-checked offline.
 - `SilentFilter`, `ScreenOnDemand` and `TranscriptRelay` offline frame tests pass (markers never reach transcripts, screenshot only on `[SCREEN]`, original history unchanged, interruption resets).
-- `cargo check` passes for the Tauri shell; `npm run build` passes for the desktop frontend.
+- `cargo check` passes for the Tauri shell; `npm run build`, `npm run lint` and `npm run typecheck` pass for the workspace.
+- `npm run build:engine` builds the standalone engine sidecar; `/health` and `/api/gnani-catalog` return 200 from the bundled executable.
+- Windows NSIS and MSI installers build successfully (`SIVA_0.1.0_x64-setup.exe`, `SIVA_0.1.0_x64_en-US.msi`).
 - The configured LLM endpoint (`http://localhost:4000`, `claude-local`) lists and answers.
 
-Not tested: a live voice session with microphone and speakers, Gnani speech round-trip (needs a Gnani API key in `.env`), RTVI transcript delivery over a live WebRTC session, echo cancellation, interruption, Windows/macOS system webviews, tray and shortcut clicks, and packaging. Test the macOS webview early: it is the main risk of this design.
+Not tested: a live voice session with microphone and speakers, Gnani speech round-trip (needs a Gnani API key in `.env`), RTVI transcript delivery over a live WebRTC session, echo cancellation, interruption, Windows/macOS system webviews, tray and shortcut clicks, and macOS installer builds (configured in GitHub Actions but not run locally). Test the macOS webview early: it is the main risk of this design.
 
 ## 13. First prompt to give the coding model
 

@@ -1,4 +1,11 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+  type KeyboardEvent,
+  type ReactNode,
+} from "react";
 import {
   AlertCircle,
   AudioLines,
@@ -147,6 +154,61 @@ function KeyStatus({ isSet }: { isSet: boolean }) {
       />
       {isSet ? "Set" : "Missing"}
     </span>
+  );
+}
+
+function SecretInput({
+  id,
+  value,
+  onChange,
+  onBlur,
+  onKeyDown,
+  placeholder,
+  show,
+  onToggleShow,
+}: {
+  id: string;
+  value: string;
+  onChange: (event: ChangeEvent<HTMLInputElement>) => void;
+  onBlur: () => void;
+  onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void;
+  placeholder: string;
+  show: boolean;
+  onToggleShow: () => void;
+}) {
+  return (
+    <div className="relative flex-1 min-w-0">
+      <input
+        id={id}
+        type={show ? "text" : "password"}
+        value={value}
+        onChange={onChange}
+        onBlur={onBlur}
+        onKeyDown={onKeyDown}
+        placeholder={placeholder}
+        autoComplete="off"
+        autoCapitalize="off"
+        spellCheck={false}
+        className={`${INPUT_CLASS} pr-9`}
+      />
+      {value.length > 0 && (
+        <button
+          type="button"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={onToggleShow}
+          aria-label={show ? "Hide API key" : "Show API key"}
+          aria-pressed={show}
+          title={show ? "Hide API key" : "Show API key"}
+          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md inline-flex items-center justify-center text-ink-3 hover:text-ink focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 cursor-pointer"
+        >
+          {show ? (
+            <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
+          ) : (
+            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
+          )}
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -354,7 +416,11 @@ export default function SettingsWindow() {
     const value = draft[draftKey].trim();
     if (!value) return;
     const view = await saveKey(key, value);
-    if (view) setDraft((prev) => ({ ...prev, [draftKey]: "" }));
+    if (view) {
+      setDraft((prev) => ({ ...prev, [draftKey]: "" }));
+      if (draftKey === "llm_key") setShowLlmKey(false);
+      else setShowGnaniKey(false);
+    }
   };
 
   const clearSecret = async (
@@ -362,7 +428,11 @@ export default function SettingsWindow() {
     draftKey: "llm_key" | "gnani_key"
   ) => {
     const view = await saveKey(key, "");
-    if (view) setDraft((prev) => ({ ...prev, [draftKey]: "" }));
+    if (view) {
+      setDraft((prev) => ({ ...prev, [draftKey]: "" }));
+      if (draftKey === "llm_key") setShowLlmKey(false);
+      else setShowGnaniKey(false);
+    }
   };
 
   const changeTtsModel = async (modelId: string) => {
@@ -785,36 +855,22 @@ export default function SettingsWindow() {
                       API key
                     </FieldLabel>
                     <div className="flex items-center gap-1.5">
-                      <div className="relative flex-1 min-w-0">
-                        <input
-                          id="sw-llm-key"
-                          type={showLlmKey ? "text" : "password"}
-                          value={draft.llm_key}
-                          onChange={(event) =>
-                            setDraft((prev) => ({ ...prev, llm_key: event.target.value }))
-                          }
-                          onBlur={() => void commitSecret("LLM_API_KEY", "llm_key")}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter") event.currentTarget.blur();
-                          }}
-                          placeholder={settings.llm_key_set ? "•••••••••••• (saved)" : "Enter API key"}
-                          autoComplete="off"
-                          className={`${INPUT_CLASS} pr-9`}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowLlmKey((prev) => !prev)}
-                          aria-label={showLlmKey ? "Hide API key" : "Show API key"}
-                          title={showLlmKey ? "Hide API key" : "Show API key"}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md inline-flex items-center justify-center text-ink-3 hover:text-ink cursor-pointer"
-                        >
-                          {showLlmKey ? (
-                            <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
-                          ) : (
-                            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
-                        </button>
-                      </div>
+                      <SecretInput
+                        id="sw-llm-key"
+                        value={draft.llm_key}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setDraft((prev) => ({ ...prev, llm_key: value }));
+                          if (!value) setShowLlmKey(false);
+                        }}
+                        onBlur={() => void commitSecret("LLM_API_KEY", "llm_key")}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") event.currentTarget.blur();
+                        }}
+                        placeholder={settings.llm_key_set ? "••••••••••••" : "Enter API key"}
+                        show={showLlmKey}
+                        onToggleShow={() => setShowLlmKey((prev) => !prev)}
+                      />
                       {settings.llm_key_set && (
                         <button
                           type="button"
@@ -972,38 +1028,22 @@ export default function SettingsWindow() {
                       Gnani API key
                     </FieldLabel>
                     <div className="flex items-center gap-1.5">
-                      <div className="relative flex-1 min-w-0">
-                        <input
-                          id="sw-gnani-key"
-                          type={showGnaniKey ? "text" : "password"}
-                          value={draft.gnani_key}
-                          onChange={(event) =>
-                            setDraft((prev) => ({ ...prev, gnani_key: event.target.value }))
-                          }
-                          onBlur={() => void commitSecret("GNANI_API_KEY", "gnani_key")}
-                          onKeyDown={(event) => {
-                            if (event.key === "Enter") event.currentTarget.blur();
-                          }}
-                          placeholder={
-                            settings.gnani_key_set ? "•••••••••••• (saved)" : "Enter Gnani API key"
-                          }
-                          autoComplete="off"
-                          className={`${INPUT_CLASS} pr-9`}
-                        />
-                        <button
-                          type="button"
-                          onClick={() => setShowGnaniKey((prev) => !prev)}
-                          aria-label={showGnaniKey ? "Hide API key" : "Show API key"}
-                          title={showGnaniKey ? "Hide API key" : "Show API key"}
-                          className="absolute right-1.5 top-1/2 -translate-y-1/2 w-6 h-6 rounded-md inline-flex items-center justify-center text-ink-3 hover:text-ink cursor-pointer"
-                        >
-                          {showGnaniKey ? (
-                            <EyeOff className="w-3.5 h-3.5" aria-hidden="true" />
-                          ) : (
-                            <Eye className="w-3.5 h-3.5" aria-hidden="true" />
-                          )}
-                        </button>
-                      </div>
+                      <SecretInput
+                        id="sw-gnani-key"
+                        value={draft.gnani_key}
+                        onChange={(event) => {
+                          const value = event.target.value;
+                          setDraft((prev) => ({ ...prev, gnani_key: value }));
+                          if (!value) setShowGnaniKey(false);
+                        }}
+                        onBlur={() => void commitSecret("GNANI_API_KEY", "gnani_key")}
+                        onKeyDown={(event) => {
+                          if (event.key === "Enter") event.currentTarget.blur();
+                        }}
+                        placeholder={settings.gnani_key_set ? "••••••••••••" : "Enter Gnani API key"}
+                        show={showGnaniKey}
+                        onToggleShow={() => setShowGnaniKey((prev) => !prev)}
+                      />
                       {settings.gnani_key_set && (
                         <button
                           type="button"
@@ -1019,7 +1059,8 @@ export default function SettingsWindow() {
                     <div className="flex items-center gap-2 flex-wrap">
                       <KeyStatus isSet={settings.gnani_key_set} />
                       <span className="text-[10.5px] leading-snug text-ink-2">
-                        Shared by speech-to-text and text-to-speech. Stored locally in .env.
+                        Shared by speech-to-text and text-to-speech. Stored locally in .env. Leave
+                        blank to keep the saved key.
                       </span>
                     </div>
                   </Card>
@@ -1214,20 +1255,8 @@ export default function SettingsWindow() {
                   </Card>
 
                   <Card>
-                    <FieldLabel>Required setup</FieldLabel>
+                    <FieldLabel>LLM Setup</FieldLabel>
                     <ul className="flex flex-col gap-1.5 text-[11.5px]">
-                      <li className="flex items-center gap-2">
-                        <span
-                          className={`w-1.5 h-1.5 rounded-full ${
-                            settings.gnani_key_set ? "bg-accent-2" : "bg-signal"
-                          }`}
-                          aria-hidden="true"
-                        />
-                        <span className="text-ink-2">Gnani API key</span>
-                        <span className="ml-auto text-ink-3">
-                          {settings.gnani_key_set ? "Set" : "Missing"}
-                        </span>
-                      </li>
                       <li className="flex items-center gap-2">
                         <span
                           className={`w-1.5 h-1.5 rounded-full ${
@@ -1250,6 +1279,24 @@ export default function SettingsWindow() {
                         <span className="text-ink-2">LLM model</span>
                         <span className="ml-auto text-ink-3">
                           {settings.llm_model.trim() ? "Set" : "Missing"}
+                        </span>
+                      </li>
+                    </ul>
+                  </Card>
+
+                  <Card>
+                    <FieldLabel>Speech Setup</FieldLabel>
+                    <ul className="flex flex-col gap-1.5 text-[11.5px]">
+                      <li className="flex items-center gap-2">
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            settings.gnani_key_set ? "bg-accent-2" : "bg-signal"
+                          }`}
+                          aria-hidden="true"
+                        />
+                        <span className="text-ink-2">Gnani API key</span>
+                        <span className="ml-auto text-ink-3">
+                          {settings.gnani_key_set ? "Set" : "Missing"}
                         </span>
                       </li>
                     </ul>

@@ -1,0 +1,22 @@
+{
+  "name": "voiceassistant",
+  "private": true,
+  "packageManager": "npm@11.16.0",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "turbo dev",
+    "build": "turbo build",
+    "lint": "turbo lint",
+    "typecheck": "turbo typecheck",
+    "dev:desktop": "npm run tauri --workspace apps/desktop -- dev",
+    "dev:landing": "npm run dev --workspace apps/landing",
+    "build:engine": "npm run build:engine --workspace apps/desktop",
+    "dist": "npm run dist --workspace apps/desktop"
+  },
+  "devDependencies": {
+    "turbo": "^2.0.0"
+  }
+}

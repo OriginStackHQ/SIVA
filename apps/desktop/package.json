@@ -6,6 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
+    "lint": "tsc --noEmit",
+    "typecheck": "tsc --noEmit",
     "build:engine": "node scripts/build-engine.mjs",
     "dist": "npm run build:engine && tauri build",
     "tauri": "tauri"

@@ -3,25 +3,36 @@
     "**/.venv",
     "**/node_modules",
     "**/__pycache__",
-    "**/desktop/dist",
-    "**/desktop/build",
-    "**/desktop/src-tauri/target",
-    "**/desktop/src-tauri/engine-dist"
+    "**/dist",
+    "**/.next",
+    "**/out",
+    "**/build",
+    "**/target",
+    "**/engine-dist",
+    "**/.turbo"
   ],
   "files.watcherExclude": {
     "**/.venv/**": true,
     "**/node_modules/**": true,
-    "**/desktop/dist/**": true,
-    "**/desktop/build/**": true,
-    "**/desktop/src-tauri/target/**": true,
-    "**/desktop/src-tauri/engine-dist/**": true
+    "**/__pycache__/**": true,
+    "**/dist/**": true,
+    "**/.next/**": true,
+    "**/out/**": true,
+    "**/build/**": true,
+    "**/target/**": true,
+    "**/engine-dist/**": true,
+    "**/.turbo/**": true
   },
   "search.exclude": {
     "**/.venv": true,
     "**/node_modules": true,
-    "**/desktop/dist": true,
-    "**/desktop/build": true,
-    "**/desktop/src-tauri/target": true,
-    "**/desktop/src-tauri/engine-dist": true
+    "**/__pycache__": true,
+    "**/dist": true,
+    "**/.next": true,
+    "**/out": true,
+    "**/build": true,
+    "**/target": true,
+    "**/engine-dist": true,
+    "**/.turbo": true
   }
 }

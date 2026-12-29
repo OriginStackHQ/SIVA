@@ -4,7 +4,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const desktopDir = resolve(dirname(fileURLToPath(import.meta.url)), "..");
-const root = resolve(desktopDir, "..");
+const root = resolve(desktopDir, "../..");
 const python =
   process.platform === "win32"
     ? join(root, ".venv", "Scripts", "python.exe")

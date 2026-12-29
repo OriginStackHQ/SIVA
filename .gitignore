@@ -6,14 +6,18 @@
 __pycache__/
 *.pyc
 
-# Node / desktop
-desktop/node_modules/
-desktop/dist/
+# Node
+node_modules/
+.turbo/
+apps/*/dist/
+apps/*/.next/
+apps/*/out/
+*.tsbuildinfo
 
 # Rust / Tauri
-desktop/src-tauri/target/
-desktop/src-tauri/engine-dist/
-desktop/build/
+apps/desktop/src-tauri/target/
+apps/desktop/src-tauri/engine-dist/
+apps/desktop/build/
 
 # Logs
 *.log
