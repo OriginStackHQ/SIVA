@@ -119,6 +119,11 @@
     overflow: hidden;
   }
 
+  input,
+  textarea {
+    user-select: text;
+  }
+
   .transcript-scroll {
     scrollbar-width: thin;
     scrollbar-color: rgba(var(--accent-3-rgb), 0.28) transparent;

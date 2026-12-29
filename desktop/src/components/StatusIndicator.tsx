@@ -7,6 +7,7 @@ interface StatusIndicatorProps {
   muted: boolean;
   errorMessage: string | null;
   inline?: boolean;
+  setupNeeded?: boolean;
 }
 
 const STATUS_META: Record<SessionStatus, { colorClass: string; textClass: string }> = {
@@ -65,10 +66,15 @@ export function StatusIndicator({
   muted,
   errorMessage,
   inline = false,
+  setupNeeded = false,
 }: StatusIndicatorProps) {
+  const showSetup = setupNeeded && status === "Stopped";
   const meta = STATUS_META[status];
-  const effectiveColor =
-    muted && status !== "Stopped" && status !== "Error" ? "text-signal" : meta.colorClass;
+  const effectiveColor = showSetup
+    ? "text-signal"
+    : muted && status !== "Stopped" && status !== "Error"
+      ? "text-signal"
+      : meta.colorClass;
 
   return (
     <div
@@ -87,10 +93,14 @@ export function StatusIndicator({
         }`}
       >
         <span className={`flex items-center justify-center shrink-0 ${effectiveColor}`}>
-          <IndicatorGlyph status={status} muted={muted} />
+          {showSetup ? (
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+          ) : (
+            <IndicatorGlyph status={status} muted={muted} />
+          )}
         </span>
-        <span className={meta.textClass}>{status}</span>
-        {muted && (
+        <span className={meta.textClass}>{showSetup ? "Setup needed" : status}</span>
+        {!showSetup && muted && (
           <>
             <span className="text-ink-4" aria-hidden="true">
               ·

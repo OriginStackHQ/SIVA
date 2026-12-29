@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useCallback, useEffect, useReducer, useRef, useState } from "react";
 import { INITIAL_SESSION_STATE, sessionReducer, type TalkMode } from "./core/session";
 import { waitForEngine } from "./engine";
+import { listenAudioChanged } from "./lib/settingsApi";
 
 function formatError(value: any): string {
   const data = value?.data ?? value;
@@ -207,6 +208,40 @@ export function useVoice() {
     }
     setMics(micList);
     setSpeakers(speakerList);
+  }, []);
+
+  useEffect(() => {
+    const sync = () => {
+      const nextMic = readSavedMic();
+      if (selectedMic.current !== nextMic) {
+        selectedMic.current = nextMic;
+        setMicId(nextMic);
+        if (client.current && ready.current && !muted.current) {
+          appliedMic.current = nextMic;
+          client.current.updateMic(nextMic);
+        }
+      }
+      const nextSpeaker = readSavedSpeaker();
+      if (selectedSpeaker.current !== nextSpeaker) {
+        selectedSpeaker.current = nextSpeaker;
+        setSpeakerId(nextSpeaker);
+        void applySpeaker(speaker.current, nextSpeaker);
+      }
+      const nextMode = readSavedTalkMode();
+      if (talkModeRef.current !== nextMode) {
+        talkModeRef.current = nextMode;
+        setTalkModeState(nextMode);
+      }
+    };
+    const offAudio = listenAudioChanged(sync);
+    const offStorage = (event: StorageEvent) => {
+      if (!event.key || event.key.startsWith("siva.")) sync();
+    };
+    window.addEventListener("storage", offStorage);
+    return () => {
+      offAudio();
+      window.removeEventListener("storage", offStorage);
+    };
   }, []);
 
   useEffect(() => {
@@ -542,10 +577,14 @@ export function useVoice() {
   }
 
   function toggleScreen() {
-    const next = !screen.current;
-    screen.current = next;
-    dispatch({ type: "SET_SCREEN", enabled: next });
-    client.current?.sendClientMessage("screen", { on: next });
+    setScreenEnabled(!screen.current);
+  }
+
+  function setScreenEnabled(enabled: boolean) {
+    if (screen.current === enabled) return;
+    screen.current = enabled;
+    dispatch({ type: "SET_SCREEN", enabled });
+    client.current?.sendClientMessage("screen", { on: enabled });
   }
 
   function micShouldBeActive(): boolean {
@@ -668,6 +707,7 @@ export function useVoice() {
     stop,
     toggleLive,
     toggleScreen,
+    setScreenEnabled,
     toggleMute,
     clearTranscript,
     mics,

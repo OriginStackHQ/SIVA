@@ -17,11 +17,17 @@ import {
   type ThemeId,
 } from "./core/theme";
 import { MicFilled, MicOffFilled, MonitorFilled, MonitorOffFilled } from "./components/FilledIcons";
-import { SettingsPanel } from "./components/SettingsPanel";
 import { StatusIndicator } from "./components/StatusIndicator";
 import { TranscriptPanel } from "./components/TranscriptPanel";
 import { VoiceOrb } from "./components/VoiceOrb";
 import { SivaIcon } from "./components/SivaIcon";
+import {
+  getSettings,
+  listenSettingsChanged,
+  listenThemeChanged,
+  openSettingsWindow,
+  type SettingsView,
+} from "./lib/settingsApi";
 import {
   isTauriEnvironment,
   isToggleLiveShortcut,
@@ -40,26 +46,21 @@ export default function App() {
     stop,
     toggleLive,
     toggleScreen,
+    setScreenEnabled,
     toggleMute,
     clearTranscript,
-    mics,
-    micId,
-    selectMic,
-    speakers,
-    speakerId,
-    selectSpeaker,
-    speakerSelectionSupported,
-    refreshDevices,
-    talkMode,
-    selectTalkMode,
     pttHeld,
     startTalking,
     stopTalking,
   } = useVoice();
   const [isQuit, setIsQuit] = useState(false);
   const [isTranscriptOpen, setIsTranscriptOpen] = useState(false);
-  const [isSettingsOpen, setIsSettingsOpen] = useState(false);
+  const [setupNeeded, setSetupNeeded] = useState(false);
   const [theme, setTheme] = useState<ThemeId>(readSavedTheme);
+  const setupNeededRef = useRef(false);
+  setupNeededRef.current = setupNeeded;
+  const promptedSetupRef = useRef(false);
+  const screenInitRef = useRef(false);
 
   useEffect(() => {
     const sync = () => {
@@ -88,6 +89,7 @@ export default function App() {
   const actionsRef = useRef({
     toggleLive,
     toggleScreen,
+    setScreenEnabled,
     toggleMute,
     stop,
     startTalking,
@@ -97,17 +99,72 @@ export default function App() {
     actionsRef.current = {
       toggleLive,
       toggleScreen,
+      setScreenEnabled,
       toggleMute,
       stop,
       startTalking,
       stopTalking,
     };
-  }, [toggleLive, toggleScreen, toggleMute, stop, startTalking, stopTalking]);
+  }, [toggleLive, toggleScreen, setScreenEnabled, toggleMute, stop, startTalking, stopTalking]);
 
-  const handleToggleLive = useCallback(() => actionsRef.current.toggleLive(), []);
+  useEffect(() => {
+    const applyThemeFromOtherWindow = (next: ThemeId) => {
+      setTheme((prev) => (prev === next ? prev : next));
+    };
+    const offTheme = listenThemeChanged(applyThemeFromOtherWindow);
+    const onStorage = (event: StorageEvent) => {
+      if (event.key === "siva.theme") applyThemeFromOtherWindow(readSavedTheme());
+    };
+    window.addEventListener("storage", onStorage);
+    return () => {
+      offTheme();
+      window.removeEventListener("storage", onStorage);
+    };
+  }, []);
+
+  useEffect(() => {
+    let disposed = false;
+    const applyView = (view: SettingsView) => {
+      if (disposed) return;
+      setSetupNeeded(!view.configured);
+      if (!screenInitRef.current) {
+        screenInitRef.current = true;
+        actionsRef.current.setScreenEnabled(view.screen === "on");
+      }
+      if (!view.configured && !promptedSetupRef.current) {
+        promptedSetupRef.current = true;
+        void openSettingsWindow();
+      }
+    };
+    const load = () => {
+      void getSettings()
+        .then(applyView)
+        .catch(() => {});
+    };
+    load();
+    const offSettings = listenSettingsChanged(applyView);
+    window.addEventListener("focus", load);
+    return () => {
+      disposed = true;
+      offSettings();
+      window.removeEventListener("focus", load);
+    };
+  }, []);
+
+  const handleToggleLive = useCallback(() => {
+    if (setupNeededRef.current) {
+      void openSettingsWindow();
+      return;
+    }
+    actionsRef.current.toggleLive();
+  }, []);
   const handleToggleScreen = useCallback(() => actionsRef.current.toggleScreen(), []);
   const handleToggleMute = useCallback(() => actionsRef.current.toggleMute(), []);
   const handleShortcutPress = useCallback(() => {
+    if (setupNeededRef.current) {
+      void openSettingsWindow();
+      return;
+    }
     if (pttLiveRef.current) actionsRef.current.startTalking();
     else actionsRef.current.toggleLive();
   }, []);
@@ -187,34 +244,8 @@ export default function App() {
     };
   }, [pttLive]);
 
-  useEffect(() => {
-    if (sessionActive) setIsSettingsOpen(false);
-  }, [sessionActive]);
-
-  useEffect(() => {
-    if (!isSettingsOpen) return;
-
-    const handleKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setIsSettingsOpen(false);
-    };
-
-    window.addEventListener("keydown", handleKeyDown);
-    return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isSettingsOpen]);
-
   const handleToggleTranscript = () => {
-    const next = !isTranscriptOpen;
-    setIsTranscriptOpen(next);
-    if (next) setIsSettingsOpen(false);
-  };
-
-  const handleToggleSettings = () => {
-    const next = !isSettingsOpen;
-    setIsSettingsOpen(next);
-    if (next) {
-      setIsTranscriptOpen(false);
-      void refreshDevices(true);
-    }
+    setIsTranscriptOpen((prev) => !prev);
   };
 
   const handlePttPointerDown = (event: React.PointerEvent<HTMLButtonElement>) => {
@@ -369,6 +400,7 @@ export default function App() {
                 muted={state.muted}
                 errorMessage={state.errorMessage}
                 inline
+                setupNeeded={setupNeeded}
               />
             </div>
 
@@ -546,46 +578,20 @@ export default function App() {
 
               <button
                 type="button"
-                onClick={handleToggleSettings}
-                aria-expanded={isSettingsOpen}
-                aria-controls="siva-settings-region"
-                aria-label={isSettingsOpen ? "Hide settings" : "Show settings"}
-                title="Settings"
-                className={`w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 shrink-0 cursor-pointer ${
-                  isSettingsOpen
-                    ? "bg-accent-1 text-white"
-                    : "bg-btn-neutral hover:bg-btn-hover text-ink hover:text-ink-strong"
-                }`}
+                onClick={() => void openSettingsWindow()}
+                aria-label="Open settings"
+                title={setupNeeded ? "Setup needed - open settings" : "Settings"}
+                className="relative w-7 h-7 rounded-lg inline-flex items-center justify-center transition-colors focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-accent-2 shrink-0 cursor-pointer bg-btn-neutral hover:bg-btn-hover text-ink hover:text-ink-strong"
               >
                 <Settings className="w-3.5 h-3.5" aria-hidden="true" />
+                {setupNeeded && (
+                  <span
+                    className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-signal"
+                    aria-hidden="true"
+                  />
+                )}
               </button>
             </div>
-          </div>
-        </div>
-
-        <div
-          className={`grid transition-[grid-template-rows,opacity] duration-200 ease-out motion-reduce:transition-none ${
-            isSettingsOpen ? "grid-rows-[1fr] opacity-100" : "grid-rows-[0fr] opacity-0"
-          }`}
-          aria-hidden={!isSettingsOpen}
-          inert={!isSettingsOpen}
-        >
-          <div className="overflow-hidden min-h-0">
-            <SettingsPanel
-              mics={mics}
-              micId={micId}
-              onSelectMic={selectMic}
-              speakers={speakers}
-              speakerId={speakerId}
-              onSelectSpeaker={selectSpeaker}
-              speakerSelectionSupported={speakerSelectionSupported}
-              onRefreshDevices={() => refreshDevices(true)}
-              talkMode={talkMode}
-              onSelectTalkMode={selectTalkMode}
-              theme={theme}
-              onSelectTheme={setTheme}
-              shortcutLabel={shortcutLabel}
-            />
           </div>
         </div>
 
